@@ -2105,9 +2105,9 @@ def dashboard(request: Request):
 
 PLAN_LAST_COL = 26   # แสดงคอลัมน์ A–Z ของชีตแผนงาน
 PLAN_FRESH_MIN_SECS = 15   # ปุ่มรีเฟรชอ่านชีตสดได้ไม่ถี่กว่านี้ (วินาที)
-# ชีตที่หน้าแผนงาน (/plan) อ่าน — แยกจาก SOURCE_ID ที่หน้าเช็กรถใช้ จะได้ทดลองกับชีต DEMO ได้
-# โดยไม่กระทบหน้าเช็กรถ ตั้ง PLAN_PAGE_ID / PLAN_PAGE_TAB ที่ Vercel (ไม่ตั้ง = ใช้ชีตเดิม)
-PLAN_PAGE_ID  = os.environ.get("PLAN_PAGE_ID")  or SOURCE_ID
+# ชีตที่หน้าแผนงาน (/plan) อ่านและเขียน = "แผนงาน Gasbulk" ตัวจริง (SOURCE_ID) ตั้งแต่ 2026-11-27
+# (เดิมใช้ชีต DEMO ผ่านตัวแปร PLAN_PAGE_ID — เลิกอ่านตัวแปรนั้นแล้ว · ถ้าจะกลับไปทดลองกับชีตอื่น ตั้ง PLAN_PAGE_OVERRIDE)
+PLAN_PAGE_ID  = os.environ.get("PLAN_PAGE_OVERRIDE") or SOURCE_ID
 # ชีต "ข้อมูลรถ+พขร (แก๊สบัลค์)" — ใช้ "อ่านอย่างเดียว" เพื่อเติมข้อมูลรถ/พขร. อัตโนมัติ (ไม่ตั้ง = ไม่อ่าน)
 # ใส่ลิงก์เต็มหรือเฉพาะ id ก็ได้; ต้องแชร์ชีตให้บัญชีของเว็บแบบ "ผู้ดู (Viewer)" ชีตนี้ห้ามมีโค้ดส่วนไหนเขียน
 _m_cars = re.search(r"/d/([A-Za-z0-9_-]{20,})", os.environ.get("CARS_SHEET_ID", ""))
@@ -2275,7 +2275,7 @@ def plan_reason(p: PlanReason):
     if old == new:
         return {"ok": True, "value": old}
     if old != p.old.strip():
-        return JSONResponse(status_code=409, content={"detail": f"ช่องนี้ถูกแก้ไปแล้วเป็น “{old or 'ว่าง'}” — ยังไม่เขียนทับ", "value": old})
+        return JSONResponse(status_code=409, content={"detail": f"ช่องนี้ถูกแก้ไปแล้วเป็น “{old or 'ว่าง'}” — ยังไม่เขียนทับ" + _who_plan(sh, cur_key, letter, old), "value": old})
     try:
         ws.update(values=[[new]], range_name=f"{letter}{p.row}", value_input_option="RAW")
     except Exception as e:
@@ -2451,8 +2451,8 @@ def _write_block_reason(flag: str) -> str:
         seen = os.environ.get(flag)           # สวิตช์พวกนี้ไม่ใช่ความลับ โชว์ค่าที่เห็นจริงเพื่อไล่หาว่าตั้งผิดตรงไหน
         hint = " [ระบบไม่เห็นตัวแปรนี้เลย — ตั้งแล้วต้อง Redeploy]" if seen is None else f" [ระบบเห็นค่า {seen!r} — ต้องเป็น 1]"
         return f"ยังไม่เปิดการเขียนลงชีต (ตั้ง {flag}=1 ที่ Vercel){hint} — ตอนนี้ดูได้อย่างเดียว"
-    if PLAN_PAGE_ID in (SOURCE_ID, PLAN_ID) or (CARS_SHEET_ID and PLAN_PAGE_ID == CARS_SHEET_ID):
-        return "ชีตปลายทางเป็นชีตจริง — ระบบยอมเขียนเฉพาะชีตทดลอง ตั้ง PLAN_PAGE_ID เป็นชีต DEMO ก่อน"
+    if PLAN_PAGE_ID == PLAN_ID or (CARS_SHEET_ID and PLAN_PAGE_ID == CARS_SHEET_ID):
+        return "ชีตปลายทางไม่ใช่ไฟล์แผนงาน — ตรวจค่า PLAN_PAGE_OVERRIDE"
     return ""
 
 
@@ -2500,6 +2500,43 @@ def _editlog_ws(sh):
             lg.append_row(["เวลา", "ผู้แก้", "แถว", "คอลัมน์", "ค่าเดิม", "ค่าใหม่", "JOB|Drop", "หมายเหตุ"])
         _gs_cache["log"][PLAN_PAGE_ID] = lg
     return lg
+
+
+def _who_note(name: str, when: str, via_sheet: bool = False) -> str:
+    if via_sheet:
+        return " — ค่านี้ไม่ได้แก้ผ่านเว็บ (แก้ในชีตโดยตรง ระบบไม่ทราบชื่อ)" + (f" · แก้ผ่านเว็บครั้งล่าสุดโดย {name or 'ไม่ระบุชื่อ'} เมื่อ {when}" if when else "")
+    return f" — แก้ล่าสุดโดย {name or 'ไม่ระบุชื่อ'} เมื่อ {when}"
+
+
+def _who_plan(sh, key: str, letter: str, current: str) -> str:
+    """แถว key + คอลัมน์ letter แก้ล่าสุดโดยใคร (จากแท็บ EditLog ของไฟล์แผนงาน) → ข้อความต่อท้ายคำเตือน · หาไม่ได้ = บอกว่าแก้ในชีต"""
+    try:
+        rows = sh.values_get(_qtab(EDIT_LOG_TAB)).get("values", [])
+    except Exception:
+        return ""
+    for r in reversed(rows[1:]):
+        r = list(r) + [""] * 8
+        if r[6] == key and r[3] == letter:
+            return _who_note(r[1], r[0], via_sheet=str(r[5]).strip() != str(current).strip())
+    return _who_note("", "", via_sheet=True)
+
+
+def _who_status(tab: str, key: str, day: str, current: str) -> str:
+    """ช่องสถานะ (รถ/คน × วัน) แก้ล่าสุดโดยใคร (จากแท็บ StatusLog ของไฟล์ข้อมูลรถ+พขร)"""
+    try:
+        rows = _status_file().values_get(_qtab(STATUS_LOG_TAB)).get("values", [])
+    except Exception:
+        return ""
+    for r in reversed(rows[1:]):
+        r = list(r) + [""] * 8
+        if r[2] != tab or r[3] != key:
+            continue
+        d = str(r[4])
+        lo, hi = (d.split(" ถึง ") + [d])[:2] if " ถึง " in d else (d, d)
+        if lo <= day <= hi:
+            new = str(r[7]).split(" · ")[0].strip().upper()
+            return _who_note(r[1], r[0], via_sheet=new != str(current).strip().upper())
+    return _who_note("", "", via_sheet=True)
 
 
 def _pad_row(vals) -> list:
@@ -2789,6 +2826,8 @@ async def plan_import(request: Request, file: Optional[UploadFile] = File(None),
                       commit: int = Form(0), replace: int = Form(1), master_json: str = Form(""), near: int = Form(0),
                       skip_dups: int = Form(0), by: str = Form("")):
     """ครั้งแรกส่ง file (อ่านใบจัดรถ) ครั้งต่อไปส่ง rows_json (แถวที่แก้ในหน้าต่างนำเข้า) เพื่อตรวจซ้ำ/เขียนจริง"""
+    if PLAN_PAGE_ID == SOURCE_ID:
+        replace = 0                       # ชีตจริง: เพิ่มเข้าไปเท่านั้น ไม่ลบงานเดิมของวันนั้น
     headers = None
     if rows_json:
         try:
@@ -2818,6 +2857,7 @@ async def plan_import(request: Request, file: Optional[UploadFile] = File(None),
     sheet_rows = rv.pop("sheet_rows")
     block = _import_block_reason()
     info = {**rv, "headers": headers, "total": len(rv["rows"]), "can_commit": not block, "block_reason": block,
+            "real_sheet": PLAN_PAGE_ID == SOURCE_ID,
             "target": "ชีตทดลอง" if PLAN_PAGE_ID != SOURCE_ID else "ชีตจริง", "existing": None,
             "master": master if file is not None and not rows_json else None, "master_n": len(master or {})}
 
@@ -3386,7 +3426,7 @@ def plan_edit(p: PlanEdit):
             "แถวนี้ในชีตเปลี่ยนไปแล้ว (มีคนแก้หรือแทรกแถว) — กดรีเฟรชแล้วแก้ใหม่", "current": cur[p.col]})
     if str(cur[p.col]).strip() != p.old.strip():
         return JSONResponse(status_code=409, content={"detail":
-            "ช่องนี้มีคนแก้ไปก่อนแล้ว — ยังไม่เขียนทับ", "current": cur[p.col]})
+            "ช่องนี้มีคนแก้ไปก่อนแล้ว — ยังไม่เขียนทับ" + _who_plan(sh, cur_key, letter, cur[p.col]), "current": cur[p.col]})
 
     if p.col in (4, 13, 15) and new:                  # เบอร์รถ/เที่ยววิ่ง/Drop: กัน รถ+เที่ยว+Drop ซ้ำกับงานอื่นของวันนั้น (กรณีจัดรถพร้อมกัน)
         other = _job_conflict(ws, p, new, cur)
@@ -3505,7 +3545,7 @@ def plan_cancel(p: PlanCancel):
     if old == new:
         return {"ok": True, "status": old, "row": p.row}
     if old != p.old.strip():
-        return JSONResponse(status_code=409, content={"detail": f"สถานะจัดส่งของแถวนี้ถูกแก้ไปแล้วเป็น “{old or 'ว่าง'}” — ยังไม่เขียนทับ", "status": old})
+        return JSONResponse(status_code=409, content={"detail": f"สถานะจัดส่งของแถวนี้ถูกแก้ไปแล้วเป็น “{old or 'ว่าง'}” — ยังไม่เขียนทับ" + _who_plan(sh, cur_key, letter, old), "status": old})
     try:
         ws.update(values=[[new]], range_name=f"{letter}{p.row}", value_input_option="RAW")
     except Exception as e:
@@ -4118,10 +4158,11 @@ def _ready_sheet(tab: str, need: list, date_iso: str, first_row: int = 0, sid: s
 
 
 # ─── แก้สถานะรถ/พขร. รายวันจากหน้าแผนงาน ────────────────────────────────────────
-# เขียนได้เฉพาะไฟล์สำเนา "DEMO ข้อมูลรถ+พขร (แก๊สบัลค์)" — ชีตจริง (CARS_SHEET_ID) อ่านอย่างเดียวเหมือนเดิม
-_m_status = re.search(r"/d/([A-Za-z0-9_-]{20,})", os.environ.get("STATUS_SHEET_ID", ""))
-STATUS_SHEET_ID = (_m_status.group(1) if _m_status else os.environ.get("STATUS_SHEET_ID", "").strip().strip("\"'").strip()) \
-    or "1xsVtlB8ge6TbdlvJPfqPcLOpOCrQbsTxJHg217SToiA"
+# เขียนลงไฟล์ "ข้อมูลรถ+พขร (แก๊สบัลค์)" ตัวจริง ตั้งแต่ 2026-11-27 (เดิมใช้สำเนา DEMO 1xsVtlB8…)
+# ไฟล์เดียวกับที่หน้า รถ/คนพร้อมใช้ อ่าน → ที่แก้บนเว็บเห็นทุกหน้า · ถ้าจะใช้ไฟล์อื่น ตั้ง STATUS_SHEET_OVERRIDE
+_m_status = re.search(r"/d/([A-Za-z0-9_-]{20,})", os.environ.get("STATUS_SHEET_OVERRIDE", ""))
+STATUS_SHEET_ID = (_m_status.group(1) if _m_status else os.environ.get("STATUS_SHEET_OVERRIDE", "").strip().strip("\"'").strip()) \
+    or CARS_SHEET_ID or "1LzGg96cUQsdD-G3JJsHqQ-WB3IZz9TDH4El0frbnPms"
 STATUS_LOG_TAB = "StatusLog"
 _status_sh = None                                                 # ไฟล์ DEMO ที่เปิดไว้แล้ว (เปิดซ้ำ = เสียโควตาอ่านทุกครั้ง)
 
@@ -4137,15 +4178,15 @@ def _quota_msg(e) -> tuple:
     code = getattr(getattr(e, "response", None), "status_code", 0)
     if code == 429:
         return 429, "Google จำกัดจำนวนครั้งต่อนาที — ระบบจะลองบันทึกใหม่เองในไม่กี่วินาที"
-    return 502, f"เขียนไม่ได้ — ต้องแชร์ไฟล์ DEMO ข้อมูลรถ+พขร ให้บัญชีของเว็บเป็นผู้แก้ไข ({code})"
+    return 502, f"เขียนไม่ได้ — ต้องแชร์ไฟล์ข้อมูลรถ+พขร ให้บัญชีของเว็บเป็นผู้แก้ไข ({code})"
 
 
 def _status_block() -> str:
     """ว่าง = เขียนสถานะได้ · มีข้อความ = เหตุผลที่ไม่ให้เขียน"""
     if not _flag_on("PLAN_EDIT_ENABLED"):
         return "ยังไม่เปิดการเขียนลงชีต (PLAN_EDIT_ENABLED) — ตอนนี้ดูได้อย่างเดียว"
-    if STATUS_SHEET_ID in (SOURCE_ID, PLAN_ID, PLAN_PAGE_ID) or (CARS_SHEET_ID and STATUS_SHEET_ID == CARS_SHEET_ID):
-        return "ไฟล์สถานะเป็นชีตจริง — ระบบยอมเขียนเฉพาะไฟล์สำเนา DEMO ข้อมูลรถ+พขร"
+    if STATUS_SHEET_ID in (SOURCE_ID, PLAN_ID, PLAN_PAGE_ID):
+        return "ไฟล์สถานะไม่ใช่ไฟล์ข้อมูลรถ+พขร — ตรวจค่า STATUS_SHEET_OVERRIDE"
     return ""
 
 
@@ -4162,7 +4203,7 @@ def _status_legend(lg: dict) -> list:
 
 @app.get("/api/plan/status", include_in_schema=False)
 def plan_status(date_str: str = Query(None, alias="date")):
-    """สถานะรถ/พขร. ของวันนั้นจากไฟล์ DEMO ข้อมูลรถ+พขร → {cars: {เบอร์รถ: รหัส}, drivers: {ชื่อ: รหัส}, legend รหัสที่เลือกได้}"""
+    """สถานะรถ/พขร. ของวันนั้นจากไฟล์ข้อมูลรถ+พขร → {cars: {เบอร์รถ: รหัส}, drivers: {ชื่อ: รหัส}, legend รหัสที่เลือกได้}"""
     day = _parse_date(date_str or "") or _thai_now().strftime("%Y-%m-%d")
     cs, ds = _status_tabs(day)
     cars, drivers = {}, {}
@@ -4361,7 +4402,7 @@ def _auto_todo(data: dict) -> list:
 
 @app.get("/api/plan/status/ahead", include_in_schema=False)
 def plan_status_ahead(date_str: str = Query(None, alias="date"), n: int = Query(14), all_: int = Query(1, alias="all")):
-    """ตารางสถานะรถ/พขร. n วัน (อ่านไฟล์ DEMO ข้อมูลรถ+พขร + งานในแผนงาน) · auto_todo = จำนวนช่องที่ควรเติมจากแผนงาน"""
+    """ตารางสถานะรถ/พขร. n วัน (อ่านไฟล์ข้อมูลรถ+พขร + งานในแผนงาน) · auto_todo = จำนวนช่องที่ควรเติมจากแผนงาน"""
     day = _parse_date(date_str or "") or _thai_now().strftime("%Y-%m-%d")
     data = _ahead_data(day, max(1, min(int(n or 14), 31)))
     data["auto_todo"] = len(_auto_todo(data))
@@ -4436,7 +4477,7 @@ class StatusEdit(BaseModel):
 
 @app.post("/api/plan/status", include_in_schema=False)
 def plan_status_edit(p: StatusEdit):
-    """เขียนรหัสสถานะ 1 ช่อง (คน/รถ × วัน) ลงไฟล์ DEMO ข้อมูลรถ+พขร แล้วจดประวัติในแท็บ StatusLog ของไฟล์เดียวกัน"""
+    """เขียนรหัสสถานะ 1 ช่อง (คน/รถ × วัน) ลงไฟล์ข้อมูลรถ+พขร แล้วจดประวัติในแท็บ StatusLog ของไฟล์เดียวกัน"""
     block = _status_block()
     if block:
         raise HTTPException(403, block)
@@ -4478,7 +4519,8 @@ def plan_status_edit(p: StatusEdit):
     if not hit:
         raise HTTPException(404, f"ไม่พบ “{p.key}” ในแท็บ “{tab}”")
     if hit["code"] != p.old.strip().upper():
-        return JSONResponse(status_code=409, content={"detail": "ช่องนี้มีคนแก้ไปก่อนแล้ว — ยังไม่เขียนทับ", "current": hit["code"]})
+        return JSONResponse(status_code=409, content={"detail": f"ช่องนี้ถูกแก้ไปแล้วเป็น “{hit['code'] or 'ว่าง'}” — ยังไม่เขียนทับ"
+                                                      + _who_status(tab, p.key.strip(), day, hit["code"]), "current": hit["code"]})
     cols = [sh_info["days"].get(d) for d in span_days]
     miss = [d for d, c in zip(span_days, cols) if c is None]
     if miss:
@@ -7432,7 +7474,7 @@ function refreshCarList(cellRows){             // รายการเบอร
   const free = cars.filter(k => !use[k]), busy = cars.filter(k => use[k]);
   dl.innerHTML = free.concat(busy).map(k => '<option value="' + esc(k) + '" label="' + esc(useText(use[k])) + '"></option>').join('');
 }
-// ── สถานะรถ/พขร. รายวัน (ไฟล์ DEMO ข้อมูลรถ+พขร): ดูบนการ์ดรถ + กดป้ายเพื่อแก้ ──
+// ── สถานะรถ/พขร. รายวัน (ไฟล์ข้อมูลรถ+พขร): ดูบนการ์ดรถ + กดป้ายเพื่อแก้ ──
 let STATUS = null, STATUS_LOADING = '', STATUS_ERR = null;      // STATUS_ERR = {date, msg} — โหลดไม่ได้ ไม่ลองซ้ำเองจนกว่าจะกดลองใหม่
 async function loadStatus(d){
   if(!d || STATUS_LOADING === d || (STATUS_ERR && STATUS_ERR.date === d)) return;
@@ -7480,7 +7522,7 @@ function openStatus(car, anchor, drv){
       return '<h5>👤 ' + esc(nm) + (c ? ' — ตอนนี้ <b>' + esc(c) + '</b> ' + esc(stDesc(STATUS.driver_legend, c)) : ' — ยังไม่ได้ลง') + '</h5>' +
         (nm in STATUS.drivers ? stCodes('driver', nm, c, STATUS.driver_legend) : '<p class="mut">ไม่พบชื่อนี้ในแท็บข้อมูลพขร.</p>'); }).join('') +
     (ppl.length || !car ? '' : '<p class="mut">รถคันนี้ยังไม่มี พขร. ประจำรถ</p>') +
-    '<p class="mut" style="margin-top:10px">บันทึกลงไฟล์ DEMO ข้อมูลรถ+พขร ทันที (ประวัติอยู่ในแท็บ StatusLog)</p>';
+    '<p class="mut" style="margin-top:10px">บันทึกลงไฟล์ข้อมูลรถ+พขร ทันที (ประวัติอยู่ในแท็บ StatusLog)</p>';
   document.body.appendChild(p);
   const r = anchor.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight;
   p.style.left = Math.max(8, Math.min(r.right + 8, innerWidth - w - 8)) + 'px';
@@ -7536,7 +7578,7 @@ function drawAhead(){
     bx.innerHTML = '<div class="hd"><span>📅 สถานะรถ / พขร. — ' + ahMonth(j.days[0]) + '</span><button type="button" data-x="1" title="ปิด">✕</button></div>' +
       '<div class="nav"><button type="button" data-nav="-1">◀ เดือนก่อน</button><button type="button" data-nav="0">เดือนนี้</button>' +
       '<button type="button" data-nav="1">เดือนถัดไป ▶</button><input type="month" id="ahFrom" value="' + AH_FROM.slice(0, 7) + '" title="เลือกเดือน"></div>' +
-      (j.missing.length ? '<p class="tipd" style="color:#b45309">⚠ ยังไม่มีคอลัมน์ในชีต ' + j.missing.length + ' วัน (' + dmy(j.missing[0]) + ' เป็นต้นไป) — เพิ่มคอลัมน์เดือนนั้นในไฟล์ DEMO ข้อมูลรถ+พขร ก่อน</p>' : '') +
+      (j.missing.length ? '<p class="tipd" style="color:#b45309">⚠ ยังไม่มีคอลัมน์ในชีต ' + j.missing.length + ' วัน (' + dmy(j.missing[0]) + ' เป็นต้นไป) — เพิ่มคอลัมน์เดือนนั้นในไฟล์ข้อมูลรถ+พขร ก่อน</p>' : '') +
       (j.notes || []).map(n => '<p class="tipd" style="color:#b45309">⚠ ' + esc(n) + '</p>').join('') +
       '<div class="tabs"><button type="button" data-tab="car" class="' + (AH_TAB === 'car' ? 'on' : '') + '">🚛 รถ</button>' +
       '<button type="button" data-tab="driver" class="' + (AH_TAB === 'driver' ? 'on' : '') + '">👤 พขร.</button></div>' +
@@ -7674,7 +7716,7 @@ function editAhead(td, toPre){
     '<h5>' + (cur ? 'ตอนนี้ <b>' + esc(cur) + '</b> ' + esc(stDesc(lg, cur)) : 'ยังไม่ได้ลง') + '</h5>' +
     (ahNote(kind, key, d) ? '<p class="mut" style="margin:0 0 4px">📝 หมายเหตุเดิม: ' + esc(ahNote(kind, key, d)) + '</p>' : '') +
     '<input id="stNote" class="stnote" placeholder="📝 หมายเหตุ (ใส่เป็นคอมเมนต์ในชีต) — พิมพ์ก่อนกดรหัส" maxlength="500">' + stCodes(kind, key, cur, lg) +
-    '<p class="mut" style="margin-top:10px"><a href="#" data-go="1">📋 ไปวันนี้ในแผนงาน</a> · บันทึกลงไฟล์ DEMO ข้อมูลรถ+พขร ทันที</p>';
+    '<p class="mut" style="margin-top:10px"><a href="#" data-go="1">📋 ไปวันนี้ในแผนงาน</a> · บันทึกลงไฟล์ข้อมูลรถ+พขร ทันที</p>';
   document.body.appendChild(p);
   const r = td.getBoundingClientRect(), w = p.offsetWidth, h = p.offsetHeight;
   p.style.left = Math.max(8, Math.min(r.right + 6, innerWidth - w - 8)) + 'px';
@@ -7890,7 +7932,7 @@ function updateCarBar(){
   bar.innerHTML = '<div class="hd2">🚛 รถวันที่ ' + dmy(DATA.date) + '</div>' +
     '<div class="sum2"><span class="on">จัดแล้ว <b>' + busy.length + '</b></span><span class="free">ว่าง <b>' + free.length + '</b></span><span class="mut">/ ' + cars.length + ' คัน</span></div>' +
     '<p class="tipd">' + (EDITING ? '✋ ลากรถไปวางบนแถวในตาราง = ใส่เบอร์รถ' : '✋ กด "โหมดแก้ไข" ก่อน แล้วลากรถไปวางบนแถวได้') + ' · กดชื่อรถ = ดูงานของคันนั้น · กดป้ายรหัส = แก้สถานะรถ/พขร.</p>' +
-    (STATUS_ERR && STATUS_ERR.date === DATA.date ? '<p class="tipd" style="color:#b91c1c">⚠ อ่านสถานะรถ/พขร. จากไฟล์ DEMO ไม่ได้: ' + esc(STATUS_ERR.msg) +
+    (STATUS_ERR && STATUS_ERR.date === DATA.date ? '<p class="tipd" style="color:#b91c1c">⚠ อ่านสถานะรถ/พขร. จากไฟล์ข้อมูลรถ+พขร ไม่ได้: ' + esc(STATUS_ERR.msg) +
       ' <a href="#" id="stRetry">ลองใหม่</a></p>' : (!STATUS || STATUS.date !== DATA.date ? '<p class="tipd">⏳ กำลังโหลดสถานะรถ/พขร.…</p>' : '')) +
     (STATUS && STATUS.date === DATA.date && STATUS.notes && STATUS.notes.length ? '<p class="tipd" style="color:#b45309">⚠ ' + STATUS.notes.map(esc).join(' · ') + '</p>' : '') +
     (ok ? '<button type="button" class="ahb' + (AH_WARN ? ' wn' : '') + '" id="ahBtn">📅 สถานะรถ / พขร. ทั้งเดือน — รถซ่อม / คนลา' + (AH_WARN ? ' · ⚠ ต้องแก้ ' + AH_WARN + ' จุด' : '') + '</button>' : '') +
@@ -8810,7 +8852,7 @@ async function impPreview(){             // อ่านไฟล์ครั้
     const j = await impSend({}, IMP_WAIT_MS);
     clearInterval(tick);
     if(!j) return;
-    IMP = {rows: j.rows, headers: j.headers, edited: {}, errs: {}, warns: {}, info: j, replace: !j.existing, onlyBad: false, master: j.master || null,
+    IMP = {rows: j.rows, headers: j.headers, edited: {}, errs: {}, warns: {}, info: j, replace: !j.existing && !j.real_sheet, onlyBad: false, master: j.master || null,
            readMsg: '✅ อ่านไฟล์ “' + f.name + '” เสร็จใน ' + Math.max(1, sec()) + ' วินาที — พบ <b>' + j.total + ' งาน</b> ของวันที่ <b>' + dmy(j.date) + '</b>' +
                     (j.master_n ? ' · ข้อมูลรถ/พขร. ' + j.master_n + ' คัน' : '') + ' · ตรวจในตารางด้านล่างก่อนกดยืนยัน'};
     impMarkErrors(j);
@@ -8901,6 +8943,8 @@ function impRender(){
   const ex = IMP.near ? (j.existing
     ? 'งานที่วางจะ<b>เพิ่มเข้าวันที่ ' + dmy(j.date) + '</b> (ชีตมีอยู่แล้ว ' + j.existing + ' แถว) โดยไม่ลบงานเดิม — แทรกติดกับแถวของรถคันเดียวกัน · รถคันใหม่แทรกตามลำดับเบอร์รถ · ยังไม่มีเบอร์รถต่อท้ายวัน'
     : 'วันที่ ' + dmy(j.date) + ' ยังไม่มีในชีต จะลงต่อท้ายวันสุดท้าย ข้ามแถวสีดำ')
+    : j.real_sheet ? (j.existing ? 'งานที่วางจะ<b>เพิ่มเข้าวันที่ ' + dmy(j.date) + '</b> (ชีตมีอยู่แล้ว ' + j.existing + ' แถว) — ชีตจริง: เพิ่มเข้าไปเท่านั้น ไม่ลบงานเดิม'
+      : 'วันที่ ' + dmy(j.date) + ' ยังไม่มีในชีต จะลงต่อท้ายวันสุดท้าย ข้ามแถวสีดำ')
     : '<label><input type="checkbox" id="impReplace"' + (IMP.replace ? ' checked' : '') + '> ' + (j.existing
     ? 'แทนที่งานเดิมของวันที่ ' + dmy(j.date) + ' (ชีตมีอยู่แล้ว ' + j.existing + ' แถว) ที่ตำแหน่งเดิม ไม่แตะแถวสีดำคั่นวัน'
     : 'วันที่ ' + dmy(j.date) + ' ยังไม่มีในชีต จะลงต่อท้ายวันสุดท้าย ข้ามแถวสีดำ') + '</label>';
