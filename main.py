@@ -7133,6 +7133,12 @@ PLAN_HTML = """<!doctype html>
   #ahPop thead th{position:sticky;top:0;background:var(--card);z-index:2;font-size:11.5px}
   #ahPop th.nm,#ahPop td.nm{position:sticky;left:0;background:var(--card);text-align:left;z-index:1;max-width:210px;overflow:hidden;text-overflow:ellipsis}
   #ahPop thead th.nm{z-index:3}
+  #ahPop th .so{cursor:pointer;color:var(--mut,#6b7280);user-select:none;padding:1px 3px;border-radius:4px}
+  #ahPop th .so:hover{background:#eef2ff}
+  #ahPop th .so.on{color:#1d4ed8;font-weight:700}
+  #ahPop th.dh{cursor:pointer;user-select:none}
+  #ahPop th.dh:hover{background:#eef2ff}
+  #ahPop th.srt{background:#1d4ed8;color:#fff}
   #ahPop th.we{color:#b91c1c}
   #ahPop th.cur{background:#dbeafe;color:#1e3a8a}
   #ahPop tr.sec td{background:var(--line);font-weight:700;text-align:left}
@@ -7571,6 +7577,9 @@ document.addEventListener('keydown', e => { if(e.key === 'Escape' && document.ge
 const TH_DOW = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
 function closeAhead(){ const p = document.getElementById('ahPop'); if(p) p.remove(); }
 let AH = null, AH_ALL = true, AH_Q = '';               // ข้อมูลล่วงหน้าที่โหลดไว้ · แสดงทุกคัน/ทุกคน · คำค้น
+let AH_SORT = 'car', AH_DIR = 1;                       // เรียงตาม: car = เบอร์รถ · name = ชื่อ · 1 = น้อย→มาก
+function carNo(k){ const m = String(k || '').match(/[0-9]+/); return m ? +m[0] : 1e9; }
+function cmpCar(a, b){ return (carNo(a) - carNo(b)) || String(a).localeCompare(String(b), 'th', {numeric: true}); }
 function drawAhead(){
   const p = document.getElementById('ahPop'), j = AH; if(!p || !j) return;
   const bx = p.querySelector('.bx');
@@ -7615,16 +7624,28 @@ function drawAhead(){
   if(AH_WARN !== warn.length){ AH_WARN = warn.length; updateCarBar(); }
   const bad = (lg, codes) => codes.some(c => c === '👤✕' || (c && kd(lg, c) !== 'ok'));
   const q = AH_Q.toLowerCase(), hit = t => !q || t.toLowerCase().indexOf(q) >= 0;
-  const cars = Object.keys(carRows).filter(k => !NOCAR.test(k) && (AH_ALL || bad(j.car_legend, carRows[k])) && hit(k)).sort((a, b) => a.localeCompare(b, 'th', {numeric: true}));
-  const ppl = j.drivers.filter(x => (AH_ALL || bad(j.driver_legend, x.codes)) && hit(x.key + ' ' + carsOf(x.key).join(' '))).sort((a, b) => a.key.localeCompare(b.key, 'th'));
-  const head = '<tr><th class="nm">รถ / ชื่อ</th>' + j.days.map(d => { const w = new Date(d + 'T00:00:00').getDay();
-    return '<th class="' + (w === 0 || w === 6 ? 'we ' : '') + (d === todayISO() ? 'cur' : '') + '">' + TH_DOW[w] + '<br>' + d.slice(8, 10) + '/' + d.slice(5, 7) + '</th>'; }).join('') + '</tr>';
+  const planOf = {};
+  j.cars.forEach(x => { planOf['car|' + x.key] = x.plan || []; }); j.drivers.forEach(x => { planOf['driver|' + x.key] = x.plan || []; });
+  const byName = (a, b) => a.localeCompare(b, 'th');
+  const di = AH_SORT.indexOf('d:') === 0 ? j.days.indexOf(AH_SORT.slice(2)) : -1;   // เรียงตามวันที่ที่กด
+  const rank = (lg, c, pl) => !c ? 4 : c === '👤✕' ? 1 : kd(lg, c) === 'dn' ? 0 : kd(lg, c) === 'nd' ? 1 : (stKind(lg, c) === 'run' || pl) ? 3 : 2;
+  const firstCar = nm => carsOf(nm).sort(cmpCar)[0] || '';
+  const cars = Object.keys(carRows).filter(k => !NOCAR.test(k) && (AH_ALL || bad(j.car_legend, carRows[k])) && hit(k)).sort((a, b) => di >= 0 ? (AH_DIR * (rank(j.car_legend, carRows[a][di], (planOf['car|' + a] || [])[di]) - rank(j.car_legend, carRows[b][di], (planOf['car|' + b] || [])[di])) || cmpCar(a, b)) : AH_DIR * cmpCar(a, b));
+  const ppl = j.drivers.filter(x => (AH_ALL || bad(j.driver_legend, x.codes)) && hit(x.key + ' ' + carsOf(x.key).join(' '))).sort((a, b) => {
+    if(AH_SORT === 'name') return AH_DIR * byName(a.key, b.key);
+    if(di >= 0){ const r = AH_DIR * (rank(j.driver_legend, a.codes[di], (a.plan || [])[di]) - rank(j.driver_legend, b.codes[di], (b.plan || [])[di])); if(r) return r; }
+    const ca = firstCar(a.key), cb = firstCar(b.key);
+    if(!ca !== !cb) return ca ? -1 : 1;                 // คนที่ไม่มีรถประจำ ไว้ท้ายเสมอ
+    return (di >= 0 ? 1 : AH_DIR) * (cmpCar(ca, cb) || byName(a.key, b.key)); });
+  const arw = k => AH_SORT === k ? (AH_DIR > 0 ? ' ▲' : ' ▼') : '';
+  const sb = (k, t) => '<span class="so' + (AH_SORT === k ? ' on' : '') + '" data-sort="' + k + '" title="กดเพื่อเรียง">' + t + arw(k) + '</span>';
+  const head = '<tr><th class="nm">' + (AH_TAB === 'car' ? sb('car', 'เบอร์รถ') : sb('car', 'เบอร์รถ') + ' · ' + sb('name', 'ชื่อ')) + '</th>' + j.days.map(d => { const w = new Date(d + 'T00:00:00').getDay();
+    return '<th class="dh ' + (w === 0 || w === 6 ? 'we ' : '') + (d === todayISO() ? 'cur ' : '') + (AH_SORT === 'd:' + d ? 'srt' : '') + '" data-sort="d:' + d + '" title="กดเพื่อเรียงตามสถานะวันนี้ (ลา/หยุด/ซ่อม ขึ้นก่อน)">' +
+      TH_DOW[w] + '<br>' + d.slice(8, 10) + '/' + d.slice(5, 7) + arw('d:' + d) + '</th>'; }).join('') + '</tr>';
   const cell = (lg, c, d, k, kind, raw, pl) => { const w = wk[kind + '|' + k + '|' + d];
     const kc = c === '👤✕' ? 'nd' : kd(lg, c), run = kc === 'ok' && c && (stKind(lg, c) === 'run' || pl), nt = ahNote(kind, k, d);
     return '<td class="c ' + (run ? 'run' : kc) + (pl ? ' pl' : '') + (nt ? ' nt' : '') + (w ? ' warn' : '') + '" data-d="' + d + '" data-kind="' + kind + '" data-key="' + esc(k) + '" data-code="' + esc(raw) + '" title="' +
     esc(k + ' · ' + dmy(d) + (c ? ' · ' + c + ' ' + (c === '👤✕' ? 'พขร. ประจำรถไม่มา' : stDesc(lg, c)) : ' · ยังไม่ได้ลง') + (pl ? ' · มีงานในแผนงาน' : '') + (nt ? ' · 📝 ' + nt : '') + (w ? ' · ⚠ ' + w : '')) + '">' + esc(c) + '</td>'; };
-  const planOf = {};
-  j.cars.forEach(x => { planOf['car|' + x.key] = x.plan || []; }); j.drivers.forEach(x => { planOf['driver|' + x.key] = x.plan || []; });
   const span = j.days.length + 1;
   const sec = (t, n) => '<tr class="sec"><td colspan="' + span + '">' + t + ' (' + n + ')</td></tr>';
   p.querySelectorAll('[data-tab]').forEach(b => { b.textContent = (b.dataset.tab === 'car' ? '🚛 รถ (' + cars.length + ')' : '👤 พขร. (' + ppl.length + ')'); });
@@ -7855,8 +7876,10 @@ async function openAhead(from){
     if(e.target === p || e.target.closest('[data-x]')){ closeAhead(); return; }
     const wl = e.target.closest('li[data-wk]');
     if(wl){ AH_TAB = wl.dataset.wk; AH_Q = wl.dataset.wq; AH_BRUSH = null; p.querySelector('.bx').innerHTML = ''; drawAhead(); return; }
+    const so = e.target.closest('[data-sort]');
+    if(so){ if(AH_SORT === so.dataset.sort) AH_DIR = -AH_DIR; else { AH_SORT = so.dataset.sort; AH_DIR = 1; } drawAhead(); return; }
     const tb = e.target.closest('[data-tab]');
-    if(tb){ if(AH_TAB !== tb.dataset.tab){ AH_TAB = tb.dataset.tab; AH_BRUSH = null; AH_Q = ''; p.querySelector('.bx').innerHTML = ''; drawAhead(); } return; }
+    if(tb){ if(AH_TAB !== tb.dataset.tab){ AH_TAB = tb.dataset.tab; AH_SORT = 'car'; AH_DIR = 1; AH_BRUSH = null; AH_Q = ''; p.querySelector('.bx').innerHTML = ''; drawAhead(); } return; }
     const bb = e.target.closest('[data-br]');
     if(bb){
       AH_BRUSH = bb.dataset.br ? {kind: bb.dataset.br, code: bb.dataset.code || ''} : null;
