@@ -5165,6 +5165,93 @@ def users_delete(p: UserIn, request: Request):
     return {"ok": True}
 
 
+def _sheet_check(name: str, sid: str, need_edit: bool, use: str, tabs: list, optional: tuple = ()) -> dict:
+    """เปิดไฟล์ได้ไหม · บัญชีเว็บแก้ไขได้ไหม (ถามจาก Drive ไม่ได้เขียนลองจริง) · มีแท็บที่ต้องใช้ครบไหม"""
+    out = {"name": name, "id": sid, "use": use, "need_edit": need_edit, "ok": False, "title": "", "can_edit": None,
+           "modified": "", "tabs": [], "missing": [], "later": [], "error": ""}
+    if not sid:
+        out["error"] = "ยังไม่ได้ตั้งค่า"
+        return out
+    try:
+        sh = _gc().open_by_key(sid)
+        out["title"] = sh.title
+        have = {w.title for w in sh.worksheets()}
+        out["tabs"] = [t for t in tabs if t in have]
+        out["missing"] = [t for t in tabs if t not in have]
+        out["later"] = [t for t in optional if t not in have]
+        out["ok"] = True
+    except gspread.exceptions.APIError as e:
+        code = getattr(getattr(e, "response", None), "status_code", 0)
+        out["error"] = {403: "ไม่ได้แชร์ไฟล์ให้บัญชีของเว็บ", 404: "ไม่พบไฟล์ (ลิงก์ผิด หรือไฟล์ถูกลบ)"}.get(code, f"Google ตอบ {code}")
+        return out
+    except Exception as e:
+        out["error"] = "ไม่พบกุญแจบัญชีของเว็บ" if isinstance(e, FileNotFoundError) else type(e).__name__
+        return out
+    try:
+        r = _gc().http_client.request("get", f"https://www.googleapis.com/drive/v3/files/{sid}",
+                                      params={"fields": "capabilities(canEdit),modifiedTime", "supportsAllDrives": "true"})
+        j = r.json()
+        out["can_edit"] = bool((j.get("capabilities") or {}).get("canEdit"))
+        out["modified"] = j.get("modifiedTime", "")
+    except Exception:
+        pass                                   # ถามสิทธิ์ไม่ได้ = ไม่รู้ (ไม่ใช่เสีย)
+    return out
+
+
+@app.get("/api/sheets-health", include_in_schema=False)
+def sheets_health():
+    """หน้าผู้ใช้ (ผู้ดูแล): ชีตแต่ละไฟล์เชื่อมอยู่ไหม — อ่านอย่างเดียว"""
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = [
+        ("แผนงาน Gasbulk", PLAN_PAGE_ID, True, "หน้าแผนงาน อ่าน + เขียน · หน้าเช็กรถ/รายงาน อ่าน", [PLAN_PAGE_TAB, DEST_TAB], (EDIT_LOG_TAB,)),
+        ("ข้อมูลรถ+พขร", STATUS_SHEET_ID, True, "ตารางสถานะรถ/พขร. อ่าน + เขียน · หน้ารถ/คนพร้อมใช้ อ่าน", [READY_CAR_TAB, READY_DRIVER_TAB], (STATUS_LOG_TAB,)),
+        ("Test Report Ontime", PLAN_ID, True, "ผู้ใช้/รหัสผ่าน (แท็บ User) · ไล่รถแล้ว (ChaseLog)", [USERS_TAB, CHASE_TAB], ()),
+        ("แผนรถ PTGLG", FLEET_SHEET_ID, False, "อ่านอย่างเดียว", [], ()),
+        ("PTGL (ทะเบียนรถ/ตำแหน่ง)", PTGL_ID, False, "อ่านอย่างเดียว", [PTGL_TAB], ()),
+    ]
+    if TMS_SHEET_ID:
+        jobs.append(("TMS", TMS_SHEET_ID, False, "อ่านอย่างเดียว · ทริป TMS", [TMS_TAB], ()))
+    with ThreadPoolExecutor(6) as ex:
+        sheets = list(ex.map(lambda a: _sheet_check(*a), jobs))
+    try:
+        email = _build_creds().service_account_email
+    except Exception:
+        email = ""
+    return {"sheets": sheets, "bot": email, "checked": datetime.now(timezone(timedelta(hours=TZ_OFFSET))).strftime("%d/%m/%Y %H:%M"),
+            "switches": [{"name": "แก้ไขแผนงานทีละช่อง / สถานะรถ-พขร.", "block": _write_block_reason("PLAN_EDIT_ENABLED")},
+                         {"name": "นำเข้า Excel ลงแผนงาน", "block": _import_block_reason()}]}
+
+
+_changelog_cache: dict = {}
+
+
+@app.get("/api/changelog", include_in_schema=False)
+def changelog():
+    """ประวัติการปรับปรุงเว็บ (จาก GitHub) — ล่าสุด 60 รายการ"""
+    hit = _changelog_cache.get("v")
+    if hit and time() - hit[0] < 600:
+        return hit[1]
+    try:
+        r = httpx.get("https://api.github.com/repos/suthiphanth91-cloud/Ontimegasbulk/commits",
+                      params={"per_page": 60, "sha": "main"}, timeout=10, headers={"Accept": "application/vnd.github+json"})
+        r.raise_for_status()
+        tz = timezone(timedelta(hours=TZ_OFFSET))
+        items = []
+        for c in r.json():
+            msg = ((c.get("commit") or {}).get("message") or "").split("Co-Authored-By")[0].strip()
+            when = ((c.get("commit") or {}).get("committer") or {}).get("date", "")
+            try:
+                when = datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(tz).strftime("%d/%m/%Y %H:%M")
+            except Exception:
+                pass
+            items.append({"when": when, "title": msg.split(chr(10))[0], "sha": (c.get("sha") or "")[:7]})
+        out = {"items": items, "deployed": os.environ.get("VERCEL_GIT_COMMIT_SHA", "")[:7]}
+    except Exception as e:
+        raise HTTPException(502, f"อ่านประวัติจาก GitHub ไม่ได้ — {type(e).__name__}")
+    _changelog_cache["v"] = (time(), out)
+    return out
+
+
 @app.get("/users", response_class=HTMLResponse, include_in_schema=False)
 def users_page(request: Request):
     return _nav(USERS_HTML, request)
@@ -5288,6 +5375,19 @@ USERS_HTML = """<!doctype html>
     <p class="desc">ติ๊กเปลี่ยนสิทธิ์แล้วบันทึกทันที · มีผลกับคนที่ล็อกอินอยู่ภายใน 1 นาที · คนที่ปิด “ใช้งาน” จะเข้าระบบไม่ได้</p>
     <div class="tw"><table><thead><tr id="head"></tr></thead><tbody id="rows"><tr><td class="last">กำลังโหลด…</td></tr></tbody></table></div>
   </section>
+  <section class="card">
+    <h3>🔌 การเชื่อมต่อชีต <span class="tag" id="hsum">–</span> <button type="button" class="btn2" id="hchk" style="float:right">ตรวจใหม่</button></h3>
+    <p class="desc">เว็บเปิดไฟล์ได้ไหม · แก้ไขได้ไหม · มีแท็บที่ต้องใช้ครบไหม — ตรวจอย่างเดียว ไม่เขียนอะไรลงชีต <span id="hbot"></span></p>
+    <div class="tw"><table><thead><tr><th style="text-align:left">ไฟล์</th><th style="text-align:left">ใช้ทำอะไร</th><th>เปิดได้</th><th>แก้ไขได้</th><th style="text-align:left">แท็บ</th><th>แก้ล่าสุด</th></tr></thead>
+      <tbody id="hrows"><tr><td class="last">กำลังตรวจ…</td></tr></tbody></table></div>
+    <div id="hsw" class="desc" style="margin-top:8px"></div>
+  </section>
+  <section class="card">
+    <details id="clog"><summary style="cursor:pointer"><h3 style="display:inline">📜 ประวัติการปรับปรุงเว็บ <span class="tag" id="ccnt">กดเพื่อดู</span></h3></summary>
+      <p class="desc">ทุกครั้งที่พิมพ์ merge แล้วขึ้นเว็บ จะมีบันทึกที่นี่ (ล่าสุดอยู่บน) · ⭐ = เวอร์ชันที่ใช้อยู่ตอนนี้</p>
+      <div class="tw"><table><thead><tr><th style="text-align:left;width:130px">เมื่อ</th><th style="text-align:left">แก้อะไร</th></tr></thead><tbody id="crows"><tr><td class="last">กำลังโหลด…</td></tr></tbody></table></div>
+    </details>
+  </section>
   <p class="note">🔑 <b>รหัสกลาง</b> (APP_PASSWORD ใน Vercel) เข้าได้ทุกหน้าเสมอ ใช้กู้คืนถ้าตั้งสิทธิ์ผิดจนเข้าไม่ได้ ·
     รหัสที่ตั้งจากหน้านี้เก็บแบบ <b>เข้ารหัส</b> เปิดชีตจะไม่เห็นรหัสจริง · “เข้าใช้ล่าสุด” บันทึกตอนล็อกอินด้วยชื่อผู้ใช้สำเร็จ</p>
 </main>
@@ -5307,6 +5407,41 @@ async function api(url, body){
 }
 function permBoxes(id, on){
   document.getElementById(id).innerHTML = PAGES.map(p => '<label><input type="checkbox" value="' + p[0] + '"' + (on.includes(p[0]) ? ' checked' : '') + '>' + p[1] + '</label>').join('');
+}
+async function clog(){
+  const tb = document.getElementById('crows');
+  try{
+    const j = await api('/api/changelog');
+    document.getElementById('ccnt').textContent = j.items.length + ' ครั้งล่าสุด';
+    tb.innerHTML = j.items.map(x => '<tr><td style="text-align:left;white-space:nowrap" class="last">' + esc(x.when) + (j.deployed && x.sha === j.deployed ? ' ⭐' : '') + '</td>' +
+      '<td style="text-align:left;white-space:normal">' + esc(x.title).split(' · ').join('<br>• ') + '</td></tr>').join('') || '<tr><td class="last" colspan="2">ไม่มีข้อมูล</td></tr>';
+  }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="2">' + esc(e.message) + '</td></tr>'; }
+}
+document.getElementById('clog').addEventListener('toggle', e => { if(e.target.open && !clog.done){ clog.done = 1; clog(); } });
+document.getElementById('hchk').addEventListener('click', health);
+async function health(){
+  const tb = document.getElementById('hrows'), sm = document.getElementById('hsum');
+  tb.innerHTML = '<tr><td class="last" colspan="6">⏳ กำลังตรวจ…</td></tr>'; sm.textContent = '…';
+  let j; try{ j = await api('/api/sheets-health'); }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="6">ตรวจไม่ได้ — ' + esc(e.message) + '</td></tr>'; sm.textContent = '–'; return; }
+  let bad = 0;
+  const ic = (v, t) => v === true ? '<b style="color:#15803d">✅</b>' : v === false ? '<b style="color:#b91c1c" title="' + esc(t || '') + '">❌</b>' : '<span class="last">–</span>';
+  tb.innerHTML = j.sheets.map(x => {
+    const editBad = x.ok && x.need_edit && x.can_edit === false;
+    if(!x.ok || editBad || x.missing.length) bad++;
+    const link = x.id ? '<a href="https://docs.google.com/spreadsheets/d/' + esc(x.id) + '/edit" target="_blank" rel="noopener">' + esc(x.name) + '</a>' : esc(x.name);
+    const tabs = !x.ok ? '<span style="color:#b91c1c">' + esc(x.error) + '</span>' :
+      x.tabs.map(t => '✓ ' + esc(t)).join(' · ') + (x.missing.length ? ' <span style="color:#b91c1c">✗ ไม่มี ' + x.missing.map(esc).join(', ') + '</span>' : '') +
+      (x.later.length ? ' <span class="last">(' + x.later.map(esc).join(', ') + ' จะสร้างเองตอนแก้ครั้งแรก)</span>' : '') + (!x.tabs.length && !x.missing.length && !x.later.length ? '<span class="last">–</span>' : '');
+    const ed = !x.ok ? '<span class="last">–</span>' : !x.need_edit ? '<span class="last">ไม่ต้องใช้</span>' : ic(x.can_edit, 'ต้องแชร์ให้บัญชีเว็บเป็น “ผู้แก้ไข”');
+    const md = x.modified ? new Date(x.modified).toLocaleString('th-TH', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'}) : '–';
+    return '<tr><td style="text-align:left"><b>' + link + '</b>' + (x.title && x.title !== x.name ? '<br><span class="last">' + esc(x.title) + '</span>' : '') + '</td>' +
+      '<td style="text-align:left" class="last">' + esc(x.use) + '</td><td>' + ic(x.ok, x.error) + '</td><td>' + ed + '</td><td style="text-align:left">' + tabs + '</td><td class="last">' + md + '</td></tr>';
+  }).join('');
+  sm.textContent = bad ? '⚠ มีปัญหา ' + bad + ' ไฟล์' : '✅ เชื่อมครบ ' + j.sheets.length + ' ไฟล์';
+  sm.style.background = bad ? '#fee2e2' : '#dcfce7'; sm.style.color = bad ? '#b91c1c' : '#15803d';
+  document.getElementById('hbot').innerHTML = j.bot ? '· บัญชีของเว็บ: <code>' + esc(j.bot) + '</code> (แชร์ไฟล์ให้บัญชีนี้)' : '';
+  document.getElementById('hsw').innerHTML = '<b>สวิตช์เขียนลงชีต:</b> ' + j.switches.map(w => esc(w.name) + ' ' + (w.block ? '<span style="color:#b91c1c">🔒 ' + esc(w.block) + '</span>' : '<span style="color:#15803d">✅ เปิด</span>')).join(' · ') +
+    ' <span class="last">· ตรวจเมื่อ ' + esc(j.checked) + '</span>';
 }
 async function load(){
   try{
@@ -5378,7 +5513,7 @@ document.getElementById('gen').onclick = () => {
   const cs = 'abcdefghjkmnpqrstuvwxyz23456789', a = new Uint32Array(10); crypto.getRandomValues(a);
   const i = document.getElementById('nPw'); i.value = [...a].map(x => cs[x % cs.length]).join(''); i.type = 'text'; document.getElementById('eye').textContent = 'ซ่อน';
 };
-load();
+load(); health();
 </script>
 </body>
 </html>"""
