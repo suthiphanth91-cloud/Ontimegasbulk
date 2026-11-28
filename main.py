@@ -5215,6 +5215,8 @@ def sheets_health():
         jobs.append(("TMS", TMS_SHEET_ID, False, "อ่านอย่างเดียว · ทริป TMS", [TMS_TAB], ()))
     with ThreadPoolExecutor(6) as ex:
         sheets = list(ex.map(lambda a: _sheet_check(*a), jobs))
+    for x in sheets:
+        x["id"] = bool(x["id"])                # ลิงก์ซ่อนไว้ — ดูได้ผ่าน /api/sheets-links (ต้องใส่รหัส) เท่านั้น
     try:
         email = _build_creds().service_account_email
     except Exception:
@@ -5224,34 +5226,27 @@ def sheets_health():
                          {"name": "นำเข้า Excel ลงแผนงาน", "block": _import_block_reason()}]}
 
 
-_changelog_cache: dict = {}
+class LinksIn(BaseModel):
+    password: str = ""
 
 
-@app.get("/api/changelog", include_in_schema=False)
-def changelog():
-    """ประวัติการปรับปรุงเว็บ (จาก GitHub) — ล่าสุด 60 รายการ"""
-    hit = _changelog_cache.get("v")
-    if hit and time() - hit[0] < 600:
-        return hit[1]
-    try:
-        r = httpx.get("https://api.github.com/repos/suthiphanth91-cloud/Ontimegasbulk/commits",
-                      params={"per_page": 60, "sha": "main"}, timeout=10, headers={"Accept": "application/vnd.github+json"})
-        r.raise_for_status()
-        tz = timezone(timedelta(hours=TZ_OFFSET))
-        items = []
-        for c in r.json():
-            msg = ((c.get("commit") or {}).get("message") or "").split("Co-Authored-By")[0].strip()
-            when = ((c.get("commit") or {}).get("committer") or {}).get("date", "")
-            try:
-                when = datetime.fromisoformat(when.replace("Z", "+00:00")).astimezone(tz).strftime("%d/%m/%Y %H:%M")
-            except Exception:
-                pass
-            items.append({"when": when, "title": msg.split(chr(10))[0], "sha": (c.get("sha") or "")[:7]})
-        out = {"items": items, "deployed": os.environ.get("VERCEL_GIT_COMMIT_SHA", "")[:7]}
-    except Exception as e:
-        raise HTTPException(502, f"อ่านประวัติจาก GitHub ไม่ได้ — {type(e).__name__}")
-    _changelog_cache["v"] = (time(), out)
-    return out
+@app.post("/api/sheets-links", include_in_schema=False)
+def sheets_links(p: LinksIn, request: Request):
+    """ลิงก์ไฟล์ที่เชื่อมอยู่ — ต้องใส่รหัสกลาง หรือรหัสของผู้ใช้ที่ล็อกอินอยู่ (ผิดหลายครั้ง = ล็อกชั่วคราวเหมือนหน้าเข้าสู่ระบบ)"""
+    ip = _client_ip(request)
+    if _login_gate(ip):
+        raise HTTPException(429, "ใส่รหัสผิดหลายครั้ง — รอสักครู่แล้วลองใหม่")
+    me = _me(request)
+    u = _users().get(me) if me else None
+    master = _app_password()
+    if not ((master and _pw_equal(p.password, master)) or (u and _pw_check(p.password, u["pw"]))):
+        _login_failed(ip)
+        sleep(0.8)
+        raise HTTPException(403, "รหัสไม่ถูกต้อง")
+    url = lambda i: f"https://docs.google.com/spreadsheets/d/{i}/edit" if i else ""
+    links = [("แผนงาน Gasbulk", PLAN_PAGE_ID), ("ข้อมูลรถ+พขร", STATUS_SHEET_ID), ("Test Report Ontime", PLAN_ID),
+             ("แผนรถ PTGLG", FLEET_SHEET_ID), ("PTGL (ทะเบียนรถ/ตำแหน่ง)", PTGL_ID)] + ([("TMS", TMS_SHEET_ID)] if TMS_SHEET_ID else [])
+    return {"links": {n: url(i) for n, i in links}}
 
 
 @app.get("/users", response_class=HTMLResponse, include_in_schema=False)
@@ -5380,15 +5375,15 @@ USERS_HTML = """<!doctype html>
   <section class="card">
     <h3>🔌 การเชื่อมต่อชีต <span class="tag" id="hsum">–</span> <button type="button" class="btn2" id="hchk" style="float:right">ตรวจใหม่</button></h3>
     <p class="desc">เว็บเปิดไฟล์ได้ไหม · แก้ไขได้ไหม · มีแท็บที่ต้องใช้ครบไหม — ตรวจอย่างเดียว ไม่เขียนอะไรลงชีต <span id="hbot"></span></p>
-    <div class="tw"><table><thead><tr><th style="text-align:left">ไฟล์</th><th style="text-align:left">ใช้ทำอะไร</th><th>เปิดได้</th><th>แก้ไขได้</th><th style="text-align:left">แท็บ</th><th>แก้ล่าสุด</th></tr></thead>
+    <div class="lk" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px">
+      <span id="lkState" class="last">🔒 ลิงก์ซ่อนอยู่</span>
+      <input type="password" id="lkPw" placeholder="ใส่รหัสเพื่อดูลิงก์" autocomplete="off" style="max-width:200px">
+      <button type="button" class="btn2" id="lkGo">🔓 แสดงลิงก์</button>
+      <button type="button" class="btn2" id="lkHide" hidden>🔒 ซ่อน</button>
+    </div>
+    <div class="tw"><table><thead><tr><th style="text-align:left">ไฟล์</th><th style="text-align:left">ลิงก์</th><th style="text-align:left">ใช้ทำอะไร</th><th>เปิดได้</th><th>แก้ไขได้</th><th style="text-align:left">แท็บ</th><th>แก้ล่าสุด</th></tr></thead>
       <tbody id="hrows"><tr><td class="last">กำลังตรวจ…</td></tr></tbody></table></div>
     <div id="hsw" class="desc" style="margin-top:8px"></div>
-  </section>
-  <section class="card">
-    <details id="clog"><summary style="cursor:pointer"><h3 style="display:inline">📜 ประวัติการปรับปรุงเว็บ <span class="tag" id="ccnt">กดเพื่อดู</span></h3></summary>
-      <p class="desc">ทุกครั้งที่พิมพ์ merge แล้วขึ้นเว็บ จะมีบันทึกที่นี่ (ล่าสุดอยู่บน) · ⭐ = เวอร์ชันที่ใช้อยู่ตอนนี้</p>
-      <div class="tw"><table><thead><tr><th style="text-align:left;width:130px">เมื่อ</th><th style="text-align:left">แก้อะไร</th></tr></thead><tbody id="crows"><tr><td class="last">กำลังโหลด…</td></tr></tbody></table></div>
-    </details>
   </section>
   <p class="note">🔑 <b>รหัสกลาง</b> (APP_PASSWORD ใน Vercel) เข้าได้ทุกหน้าเสมอ ใช้กู้คืนถ้าตั้งสิทธิ์ผิดจนเข้าไม่ได้ ·
     รหัสที่ตั้งจากหน้านี้เก็บแบบ <b>เข้ารหัส</b> เปิดชีตจะไม่เห็นรหัสจริง · “เข้าใช้ล่าสุด” บันทึกตอนล็อกอินด้วยชื่อผู้ใช้สำเร็จ</p>
@@ -5410,33 +5405,51 @@ async function api(url, body){
 function permBoxes(id, on){
   document.getElementById(id).innerHTML = PAGES.map(p => '<label><input type="checkbox" value="' + p[0] + '"' + (on.includes(p[0]) ? ' checked' : '') + '>' + p[1] + '</label>').join('');
 }
-async function clog(){
-  const tb = document.getElementById('crows');
-  try{
-    const j = await api('/api/changelog');
-    document.getElementById('ccnt').textContent = j.items.length + ' ครั้งล่าสุด';
-    tb.innerHTML = j.items.map(x => '<tr><td style="text-align:left;white-space:nowrap" class="last">' + esc(x.when) + (j.deployed && x.sha === j.deployed ? ' ⭐' : '') + '</td>' +
-      '<td style="text-align:left;white-space:normal">' + esc(x.title).split(' · ').join('<br>• ') + '</td></tr>').join('') || '<tr><td class="last" colspan="2">ไม่มีข้อมูล</td></tr>';
-  }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="2">' + esc(e.message) + '</td></tr>'; }
-}
-document.getElementById('clog').addEventListener('toggle', e => { if(e.target.open && !clog.done){ clog.done = 1; clog(); } });
 document.getElementById('hchk').addEventListener('click', health);
+let LINKS = null, HJ = null;                         // ลิงก์ที่ปลดล็อกแล้ว (อยู่ในหน้าเท่านั้น ซ่อนเองใน 2 นาที)
+function lkSet(v){
+  LINKS = v; clearTimeout(lkSet.t);
+  document.getElementById('lkState').textContent = v ? '🔓 แสดงลิงก์อยู่ (ซ่อนเองใน 2 นาที)' : '🔒 ลิงก์ซ่อนอยู่';
+  document.getElementById('lkPw').hidden = !!v; document.getElementById('lkGo').hidden = !!v; document.getElementById('lkHide').hidden = !v;
+  if(v) lkSet.t = setTimeout(() => lkSet(null), 120000);
+  if(HJ) drawHealth(HJ);
+}
+async function lkOpen(){
+  const el = document.getElementById('lkPw'), pw = el.value; if(!pw){ el.focus(); return; }
+  try{ const j = await api('/api/sheets-links', {password: pw}); el.value = ''; lkSet(j.links); }
+  catch(e){ el.value = ''; toast(e.message); }
+}
+document.getElementById('lkGo').addEventListener('click', lkOpen);
+document.getElementById('lkPw').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); lkOpen(); } });
+document.getElementById('lkHide').addEventListener('click', () => lkSet(null));
+document.getElementById('hrows').addEventListener('click', async e => {
+  const b = e.target.closest('[data-cp]'); if(!b) return;
+  try{ await navigator.clipboard.writeText(b.dataset.cp); toast('คัดลอกลิงก์แล้ว'); }
+  catch(err){ const r = document.createRange(); r.selectNodeContents(b.previousElementSibling); const sl = getSelection(); sl.removeAllRanges(); sl.addRange(r); toast('เลือกลิงก์ไว้แล้ว กด Ctrl+C'); }
+});
 async function health(){
   const tb = document.getElementById('hrows'), sm = document.getElementById('hsum');
-  tb.innerHTML = '<tr><td class="last" colspan="6">⏳ กำลังตรวจ…</td></tr>'; sm.textContent = '…';
-  let j; try{ j = await api('/api/sheets-health'); }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="6">ตรวจไม่ได้ — ' + esc(e.message) + '</td></tr>'; sm.textContent = '–'; return; }
+  tb.innerHTML = '<tr><td class="last" colspan="7">⏳ กำลังตรวจ…</td></tr>'; sm.textContent = '…';
+  let j; try{ j = await api('/api/sheets-health'); }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="7">ตรวจไม่ได้ — ' + esc(e.message) + '</td></tr>'; sm.textContent = '–'; return; }
+  HJ = j; drawHealth(j);
+}
+function drawHealth(j){
+  const tb = document.getElementById('hrows'), sm = document.getElementById('hsum');
   let bad = 0;
   const ic = (v, t) => v === true ? '<b style="color:#15803d">✅</b>' : v === false ? '<b style="color:#b91c1c" title="' + esc(t || '') + '">❌</b>' : '<span class="last">–</span>';
   tb.innerHTML = j.sheets.map(x => {
     const editBad = x.ok && x.need_edit && x.can_edit === false;
     if(!x.ok || editBad || x.missing.length) bad++;
-    const link = x.id ? '<a href="https://docs.google.com/spreadsheets/d/' + esc(x.id) + '/edit" target="_blank" rel="noopener">' + esc(x.name) + '</a>' : esc(x.name);
+    const link = esc(x.name), u = LINKS && LINKS[x.name];
+    const lk = !x.id ? '<span class="last">–</span>' : u ? '<a href="' + esc(u) + '" target="_blank" rel="noopener" style="word-break:break-all">' + esc(u) + '</a> <button type="button" class="btn2" data-cp="' + esc(u) + '">📋 คัดลอก</button>'
+      : '<span class="last">🔒 ••••••••</span>';
     const tabs = !x.ok ? '<span style="color:#b91c1c">' + esc(x.error) + '</span>' :
       x.tabs.map(t => '✓ ' + esc(t)).join(' · ') + (x.missing.length ? ' <span style="color:#b91c1c">✗ ไม่มี ' + x.missing.map(esc).join(', ') + '</span>' : '') +
       (x.later.length ? ' <span class="last">(' + x.later.map(esc).join(', ') + ' จะสร้างเองตอนแก้ครั้งแรก)</span>' : '') + (!x.tabs.length && !x.missing.length && !x.later.length ? '<span class="last">–</span>' : '');
     const ed = !x.ok ? '<span class="last">–</span>' : !x.need_edit ? '<span class="last">ไม่ต้องใช้</span>' : ic(x.can_edit, 'ต้องแชร์ให้บัญชีเว็บเป็น “ผู้แก้ไข”');
     const md = x.modified ? new Date(x.modified).toLocaleString('th-TH', {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'}) : '–';
     return '<tr><td style="text-align:left"><b>' + link + '</b>' + (x.title && x.title !== x.name ? '<br><span class="last">' + esc(x.title) + '</span>' : '') + '</td>' +
+      '<td style="text-align:left;white-space:normal;min-width:220px">' + lk + '</td>' +
       '<td style="text-align:left" class="last">' + esc(x.use) + '</td><td>' + ic(x.ok, x.error) + '</td><td>' + ed + '</td><td style="text-align:left">' + tabs + '</td><td class="last">' + md + '</td></tr>';
   }).join('');
   sm.textContent = bad ? '⚠ มีปัญหา ' + bad + ' ไฟล์' : '✅ เชื่อมครบ ' + j.sheets.length + ' ไฟล์';
