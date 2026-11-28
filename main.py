@@ -5221,7 +5221,7 @@ def sheets_health():
         email = _build_creds().service_account_email
     except Exception:
         email = ""
-    return {"sheets": sheets, "bot": email, "checked": datetime.now(timezone(timedelta(hours=TZ_OFFSET))).strftime("%d/%m/%Y %H:%M"),
+    return {"sheets": sheets, "bot": email, "links_pw_set": bool(_cfg_get("links_pw")), "checked": datetime.now(timezone(timedelta(hours=TZ_OFFSET))).strftime("%d/%m/%Y %H:%M"),
             "switches": [{"name": "แก้ไขแผนงานทีละช่อง / สถานะรถ-พขร.", "block": _write_block_reason("PLAN_EDIT_ENABLED")},
                          {"name": "นำเข้า Excel ลงแผนงาน", "block": _import_block_reason()}]}
 
@@ -5230,19 +5230,87 @@ class LinksIn(BaseModel):
     password: str = ""
 
 
-@app.post("/api/sheets-links", include_in_schema=False)
-def sheets_links(p: LinksIn, request: Request):
-    """ลิงก์ไฟล์ที่เชื่อมอยู่ — ต้องใส่รหัสกลาง หรือรหัสของผู้ใช้ที่ล็อกอินอยู่ (ผิดหลายครั้ง = ล็อกชั่วคราวเหมือนหน้าเข้าสู่ระบบ)"""
+class LinksPwIn(BaseModel):
+    old: str = ""
+    new: str = ""
+
+
+CONFIG_TAB = "Config"                          # แท็บค่าตั้งของเว็บ (ไฟล์เดียวกับแท็บ User) — คีย์ | ค่า | แก้เมื่อ | โดย
+_cfg_cache: dict = {}
+
+
+def _cfg_ws():
+    sh = _gc().open_by_key(_users_sheet_id())
+    try:
+        return sh.worksheet(CONFIG_TAB)
+    except gspread.WorksheetNotFound:
+        ws = sh.add_worksheet(CONFIG_TAB, rows=50, cols=4)
+        ws.update("A1", [["คีย์", "ค่า", "แก้เมื่อ", "โดย"]], value_input_option="RAW")
+        return ws
+
+
+def _cfg_get(key: str) -> str:
+    hit = _cfg_cache.get(key)
+    if hit and time() - hit[0] < 60:
+        return hit[1]
+    try:
+        rows = _cfg_ws().get_all_values()
+    except Exception:
+        rows = []
+    val = next((r[1] for r in rows[1:] if len(r) > 1 and r[0] == key), "")
+    _cfg_cache[key] = (time(), val)
+    return val
+
+
+def _cfg_set(key: str, val: str, by: str) -> None:
+    ws = _cfg_ws()
+    rows = ws.get_all_values()
+    now = datetime.now(timezone(timedelta(hours=TZ_OFFSET))).strftime("%d/%m/%Y %H:%M")
+    i = next((n for n, r in enumerate(rows) if n and r and r[0] == key), None)
+    if i is None:
+        ws.append_row([key, val, now, by], value_input_option="RAW")
+    else:
+        ws.update(f"A{i + 1}:D{i + 1}", [[key, val, now, by]], value_input_option="RAW")
+    _cfg_cache[key] = (time(), val)
+
+
+def _pw_gate(request: Request, ok: bool) -> None:
+    """รหัสผิด = นับครั้งแบบหน้าเข้าสู่ระบบ (ผิดหลายครั้งล็อกชั่วคราว)"""
     ip = _client_ip(request)
     if _login_gate(ip):
         raise HTTPException(429, "ใส่รหัสผิดหลายครั้ง — รอสักครู่แล้วลองใหม่")
-    me = _me(request)
-    u = _users().get(me) if me else None
-    master = _app_password()
-    if not ((master and _pw_equal(p.password, master)) or (u and _pw_check(p.password, u["pw"]))):
+    if not ok:
         _login_failed(ip)
         sleep(0.8)
         raise HTTPException(403, "รหัสไม่ถูกต้อง")
+
+
+@app.post("/api/sheets-links/password", include_in_schema=False)
+def sheets_links_pw(p: LinksPwIn, request: Request):
+    """ตั้ง/เปลี่ยนรหัสดูลิงก์ — ตั้งครั้งแรกยืนยันด้วยรหัสล็อกอินของตัวเอง (หรือรหัสกลาง) · เปลี่ยน = ใส่รหัสดูลิงก์เดิม (หรือรหัสกลาง)"""
+    cur, master, me = _cfg_get("links_pw"), _app_password(), _me(request)
+    if cur:
+        ok = _pw_check(p.old, cur) or bool(master and _pw_equal(p.old, master))
+    else:
+        u = _users().get(me) if me else None
+        ok = bool(u and _pw_check(p.old, u["pw"])) or bool(master and _pw_equal(p.old, master))
+    _pw_gate(request, ok)
+    if len(p.new) < 6:
+        raise HTTPException(400, "รหัสใหม่ต้องมีอย่างน้อย 6 ตัว")
+    try:
+        _cfg_set("links_pw", _pw_hash(p.new), me or "รหัสกลาง")
+    except Exception as e:
+        raise HTTPException(502, f"บันทึกรหัสไม่ได้ — {type(e).__name__}")
+    return {"ok": True}
+
+
+@app.post("/api/sheets-links", include_in_schema=False)
+def sheets_links(p: LinksIn, request: Request):
+    """ลิงก์ไฟล์ที่เชื่อมอยู่ — ต้องใส่รหัสดูลิงก์ (ตั้งจากหน้าผู้ใช้) หรือรหัสกลาง · ผิดหลายครั้ง = ล็อกชั่วคราว"""
+    cur, master = _cfg_get("links_pw"), _app_password()
+    if not cur:
+        raise HTTPException(409, "ยังไม่ได้ตั้งรหัสดูลิงก์ — กด “ตั้งรหัส” ก่อน")
+    _pw_gate(request, _pw_check(p.password, cur) or bool(master and _pw_equal(p.password, master)))
     url = lambda i: f"https://docs.google.com/spreadsheets/d/{i}/edit" if i else ""
     links = [("แผนงาน Gasbulk", PLAN_PAGE_ID), ("ข้อมูลรถ+พขร", STATUS_SHEET_ID), ("Test Report Ontime", PLAN_ID),
              ("แผนรถ PTGLG", FLEET_SHEET_ID), ("PTGL (ทะเบียนรถ/ตำแหน่ง)", PTGL_ID)] + ([("TMS", TMS_SHEET_ID)] if TMS_SHEET_ID else [])
@@ -5377,9 +5445,16 @@ USERS_HTML = """<!doctype html>
     <p class="desc">เว็บเปิดไฟล์ได้ไหม · แก้ไขได้ไหม · มีแท็บที่ต้องใช้ครบไหม — ตรวจอย่างเดียว ไม่เขียนอะไรลงชีต <span id="hbot"></span></p>
     <div class="lk" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px">
       <span id="lkState" class="last">🔒 ลิงก์ซ่อนอยู่</span>
-      <input type="password" id="lkPw" placeholder="ใส่รหัสเพื่อดูลิงก์" autocomplete="off" style="max-width:200px">
+      <input type="password" id="lkPw" placeholder="รหัสดูลิงก์" autocomplete="off" style="max-width:200px">
       <button type="button" class="btn2" id="lkGo">🔓 แสดงลิงก์</button>
       <button type="button" class="btn2" id="lkHide" hidden>🔒 ซ่อน</button>
+      <button type="button" class="btn2" id="lkSetBtn">🔑 ตั้งรหัส</button>
+    </div>
+    <div id="lkSetF" hidden style="display:none;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 8px;padding:8px;border:1px dashed var(--line);border-radius:8px">
+      <input type="password" id="lkOld" autocomplete="off" style="max-width:220px">
+      <input type="password" id="lkNew" placeholder="รหัสดูลิงก์ใหม่ (6 ตัวขึ้นไป)" autocomplete="new-password" style="max-width:220px">
+      <input type="password" id="lkNew2" placeholder="ใส่รหัสใหม่อีกครั้ง" autocomplete="new-password" style="max-width:200px">
+      <button type="button" class="btn" id="lkSave">บันทึกรหัส</button><button type="button" class="btn2" id="lkCancel">ยกเลิก</button>
     </div>
     <div class="tw"><table><thead><tr><th style="text-align:left">ไฟล์</th><th style="text-align:left">ลิงก์</th><th style="text-align:left">ใช้ทำอะไร</th><th>เปิดได้</th><th>แก้ไขได้</th><th style="text-align:left">แท็บ</th><th>แก้ล่าสุด</th></tr></thead>
       <tbody id="hrows"><tr><td class="last">กำลังตรวจ…</td></tr></tbody></table></div>
@@ -5411,6 +5486,7 @@ function lkSet(v){
   LINKS = v; clearTimeout(lkSet.t);
   document.getElementById('lkState').textContent = v ? '🔓 แสดงลิงก์อยู่ (ซ่อนเองใน 2 นาที)' : '🔒 ลิงก์ซ่อนอยู่';
   document.getElementById('lkPw').hidden = !!v; document.getElementById('lkGo').hidden = !!v; document.getElementById('lkHide').hidden = !v;
+  if(!v && typeof lkMode === 'function' && HJ) lkMode();
   if(v) lkSet.t = setTimeout(() => lkSet(null), 120000);
   if(HJ) drawHealth(HJ);
 }
@@ -5422,6 +5498,26 @@ async function lkOpen(){
 document.getElementById('lkGo').addEventListener('click', lkOpen);
 document.getElementById('lkPw').addEventListener('keydown', e => { if(e.key === 'Enter'){ e.preventDefault(); lkOpen(); } });
 document.getElementById('lkHide').addEventListener('click', () => lkSet(null));
+let LK_SET = false;                                  // ตั้งรหัสดูลิงก์แล้วหรือยัง
+function lkMode(){
+  const f = document.getElementById('lkSetF'), open = !f.hidden;
+  document.getElementById('lkSetBtn').textContent = LK_SET ? '🔑 เปลี่ยนรหัส' : '🔑 ตั้งรหัส';
+  document.getElementById('lkOld').placeholder = LK_SET ? 'รหัสดูลิงก์เดิม' : 'รหัสที่ใช้ล็อกอินของคุณ (ยืนยันตัวตน)';
+  if(!LINKS){ document.getElementById('lkPw').hidden = !LK_SET; document.getElementById('lkGo').hidden = !LK_SET; }
+  if(!LK_SET && !LINKS) document.getElementById('lkState').textContent = '🔒 ลิงก์ซ่อนอยู่ · ยังไม่ได้ตั้งรหัสดูลิงก์';
+  f.style.display = open ? 'flex' : 'none';
+}
+document.getElementById('lkSetBtn').addEventListener('click', () => { const f = document.getElementById('lkSetF'); f.hidden = !f.hidden; lkMode(); if(!f.hidden) document.getElementById('lkOld').focus(); });
+document.getElementById('lkCancel').addEventListener('click', () => { document.getElementById('lkSetF').hidden = true; lkMode(); });
+document.getElementById('lkSave').addEventListener('click', async () => {
+  const o = document.getElementById('lkOld'), a = document.getElementById('lkNew'), b = document.getElementById('lkNew2');
+  if(!o.value){ o.focus(); return; }
+  if(a.value.length < 6){ toast('รหัสใหม่ต้องมีอย่างน้อย 6 ตัว'); a.focus(); return; }
+  if(a.value !== b.value){ toast('รหัสใหม่ 2 ช่องไม่ตรงกัน'); b.value = ''; b.focus(); return; }
+  try{ await api('/api/sheets-links/password', {old: o.value, new: a.value}); toast('บันทึกรหัสดูลิงก์แล้ว'); LK_SET = true; document.getElementById('lkSetF').hidden = true; lkMode(); }
+  catch(e){ toast(e.message); }
+  o.value = ''; a.value = ''; b.value = '';
+});
 document.getElementById('hrows').addEventListener('click', async e => {
   const b = e.target.closest('[data-cp]'); if(!b) return;
   try{ await navigator.clipboard.writeText(b.dataset.cp); toast('คัดลอกลิงก์แล้ว'); }
@@ -5431,7 +5527,7 @@ async function health(){
   const tb = document.getElementById('hrows'), sm = document.getElementById('hsum');
   tb.innerHTML = '<tr><td class="last" colspan="7">⏳ กำลังตรวจ…</td></tr>'; sm.textContent = '…';
   let j; try{ j = await api('/api/sheets-health'); }catch(e){ tb.innerHTML = '<tr><td class="last" colspan="7">ตรวจไม่ได้ — ' + esc(e.message) + '</td></tr>'; sm.textContent = '–'; return; }
-  HJ = j; drawHealth(j);
+  HJ = j; LK_SET = !!j.links_pw_set; lkMode(); drawHealth(j);
 }
 function drawHealth(j){
   const tb = document.getElementById('hrows'), sm = document.getElementById('hsum');
