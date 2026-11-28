@@ -5176,9 +5176,11 @@ def _sheet_check(name: str, sid: str, need_edit: bool, use: str, tabs: list, opt
         sh = _gc().open_by_key(sid)
         out["title"] = sh.title
         have = {w.title for w in sh.worksheets()}
-        out["tabs"] = [t for t in tabs if t in have]
-        out["missing"] = [t for t in tabs if t not in have]
-        out["later"] = [t for t in optional if t not in have]
+        has = lambda t: t in have or any(h.startswith(t + "_") for h in have)   # ChaseLog = แท็บรายวัน ChaseLog_dd.mm.yyyy
+        out["tabs"] = [t for t in tabs if has(t)]
+        out["missing"] = [t for t in tabs if not has(t)]
+        out["later"] = [t for t in optional if not has(t)]
+        out["tabs"] += [t for t in optional if has(t)]
         out["ok"] = True
     except gspread.exceptions.APIError as e:
         code = getattr(getattr(e, "response", None), "status_code", 0)
@@ -5205,7 +5207,7 @@ def sheets_health():
     jobs = [
         ("แผนงาน Gasbulk", PLAN_PAGE_ID, True, "หน้าแผนงาน อ่าน + เขียน · หน้าเช็กรถ/รายงาน อ่าน", [PLAN_PAGE_TAB, DEST_TAB], (EDIT_LOG_TAB,)),
         ("ข้อมูลรถ+พขร", STATUS_SHEET_ID, True, "ตารางสถานะรถ/พขร. อ่าน + เขียน · หน้ารถ/คนพร้อมใช้ อ่าน", [READY_CAR_TAB, READY_DRIVER_TAB], (STATUS_LOG_TAB,)),
-        ("Test Report Ontime", PLAN_ID, True, "ผู้ใช้/รหัสผ่าน (แท็บ User) · ไล่รถแล้ว (ChaseLog)", [USERS_TAB, CHASE_TAB], ()),
+        ("Test Report Ontime", PLAN_ID, True, "ผู้ใช้/รหัสผ่าน (แท็บ User) · ไล่รถแล้ว (ChaseLog)", [USERS_TAB], (CHASE_TAB,)),
         ("แผนรถ PTGLG", FLEET_SHEET_ID, False, "อ่านอย่างเดียว", [], ()),
         ("PTGL (ทะเบียนรถ/ตำแหน่ง)", PTGL_ID, False, "อ่านอย่างเดียว", [PTGL_TAB], ()),
     ]
