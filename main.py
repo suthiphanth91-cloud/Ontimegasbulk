@@ -4587,6 +4587,21 @@ def _ready_plan(rows: list, date_iso: str) -> tuple:
     return cars, people, cancelled, stored
 
 
+def _ready_held(rows: list, date_iso: str) -> dict:
+    """รถที่ยังมีงานโหลดเก็บค้างอยู่ในวันนั้น (โหลดวันก่อน ยังไม่ได้ส่ง) → {คีย์รถ: วันที่เริ่มงาน}
+    ช่วงวันใช้หลักเดียวกับตารางสถานะ (_plan_busy: เริ่ม→จบ ยาวสุด 7 วัน)"""
+    out: dict = {}
+    today = _today_thai()
+    for r in rows:
+        if STORED_WORD not in (_cell(r, PLAN_STATUS) + " " + _cell(r, PLAN_DEST)).lower():
+            continue
+        key = _car_key(_cell(r, PLAN_CARNO))
+        span = _plan_busy(r, today) if key else None
+        if span and span[0] <= date_iso <= span[1]:
+            out[key] = min(out.get(key, span[0]), span[0])
+    return out
+
+
 def _ready_col(head: list, *names: str):
     """หาคอลัมน์จากชื่อหัวตาราง — ลองตามลำดับที่ให้มา แล้วค่อยหาแบบ "มีคำนี้อยู่ในหัว" """
     for n in names:
@@ -4603,11 +4618,12 @@ def _ready_count(items: list, key: str) -> list:
     return sorted(({"name": k, "n": v} for k, v in tally.items()), key=lambda d: (-d["n"], d["name"]))
 
 
-def build_ready_report(date_iso: str, plan_rows: list, target: float) -> dict:
+def build_ready_report(date_iso: str, plan_rows: list, target: float, stored_rows: list = None) -> dict:
     """สรุปรถ/คนพร้อมใช้งานของวันที่ระบุ — รวมชีตสถานะรายวันเข้ากับงานจริงในชีตแผนงาน"""
     plan, driver_jobs, cancelled, stored = _ready_plan(plan_rows, date_iso)
     trips = {k: len(v["jobs"]) for k, v in plan.items()}          # เบอร์รถ → จำนวนเที่ยว (เลข JOB ไม่ซ้ำ)
     drops = {k: v["drops"] for k, v in plan.items()}              # เบอร์รถ → จำนวน drop (แถว)
+    held = _ready_held(plan_rows if stored_rows is None else stored_rows, date_iso)                       # โหลดเก็บค้างจากวันก่อน = รถยังมีงาน
     notes: list = []
 
     # ── รถ ──
@@ -4636,6 +4652,8 @@ def build_ready_report(date_iso: str, plan_rows: list, target: float) -> dict:
         if kind != "down":                    # พร้อมใช้ → วิ่งงานหรือไม่ ดูจากแผนงาน ไม่ดูรหัส R ในชีต
             if n:
                 kind = "run"
+            elif key in held:                 # ไม่มีเที่ยวใหม่ แต่ยังบรรทุกงานโหลดเก็บอยู่
+                kind, why = "run", f"โหลดเก็บ (ตั้งแต่ {held[key][8:10]}/{held[key][5:7]})"
             elif kind == "run":               # ชีตลง R ไว้ แต่วันนั้นไม่มีงานในแผน — บอกให้รู้ว่าไม่ตรงกัน
                 kind, mismatch, why = "free", mismatch + 1, "ชีตลงวิ่งงาน แต่ไม่มีงานในแผน"
             elif kind == "nodriver":
@@ -4843,10 +4861,11 @@ def report_ready(date_from: str = Query(None, alias="from"), date_to: str = Quer
     for r in plan_rows:
         by_date.setdefault(_parse_date(_cell(r, PLAN_DATE)), []).append(r)
     cache: dict = {}
+    stored_rows = [r for r in plan_rows if STORED_WORD in (_cell(r, PLAN_STATUS) + " " + _cell(r, PLAN_DEST)).lower()]
 
     def day_rep(d):
         if d not in cache:
-            cache[d] = build_ready_report(d, by_date.get(d, []), tg)
+            cache[d] = build_ready_report(d, by_date.get(d, []), tg, stored_rows)
         return cache[d]
 
     span = [(f0 + timedelta(days=k)).strftime("%Y-%m-%d") for k in range((t0 - f0).days + 1)]
