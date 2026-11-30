@@ -4790,8 +4790,10 @@ def _ready_merge(reps: list) -> dict:
         for r in reps:
             for x in r[key]:
                 e = out.setdefault(x[ident], dict({f: x.get(f, "") for f in extra}, **{ident: x[ident], "trips": 0, "drops": 0,
-                                                                                       "d_run": 0, "d_free": 0, "d_down": 0, "whys": {}}))
+                                                                                       "d_run": 0, "d_free": 0, "d_down": 0, "whys": {}, "idle": []}))
                 e["trips"] += x["trips"]
+                if x["kind"] != "run":                   # วันที่ไม่มีงาน: [วันที่, สถานะ, เหตุผล]
+                    e["idle"].append([r["date"], x["kind"], x.get("why", "")])
                 e["drops"] += x.get("drops", 0)
                 k = {"run": "d_run", "down": "d_down"}.get(x["kind"], "d_free")
                 e[k] += 1
@@ -4803,6 +4805,7 @@ def _ready_merge(reps: list) -> dict:
             e["kind"] = best
             e["why"] = max(e["whys"], key=e["whys"].get) if e["whys"] else ""
             e["code"] = ""
+            e["idle_n"] = len(e["idle"])
             del e["whys"]
             rows.append(e)
         return sorted(rows, key=lambda e: ({"down": 0, "free": 1, "run": 2}[e["kind"]], -e["d_down"], -e["trips"], str(e[ident])))
@@ -6852,7 +6855,7 @@ READY_HTML = """<!doctype html>
     <section class="panel c12" id="carsP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายคัน</h3><span class="s2" id="rowSub"></span></div>
       <div class="chips" id="carChips"></div>
       <span class="grow"></span><input type="search" id="q" placeholder="ค้นหา เบอร์รถ / ทะเบียน / สถานะ" style="min-width:240px"></div>
-      <div class="tw"><table><thead id="carsH"><tr><th data-k="car">เบอร์รถ</th><th data-k="area">พื้นที่</th><th data-k="vtype">ประเภท</th><th class="m-hide" data-k="plate">ทะเบียน</th><th data-k="kind">สถานะ</th><th data-k="why">เหตุผล</th><th class="n" data-k="trips">เที่ยว</th><th class="n" data-k="drops">Drop</th></tr></thead>
+      <div class="tw"><table><thead id="carsH"><tr><th data-k="car">เบอร์รถ</th><th data-k="area">พื้นที่</th><th data-k="vtype">ประเภท</th><th class="m-hide" data-k="plate">ทะเบียน</th><th data-k="kind">สถานะ</th><th data-k="why">เหตุผล</th><th data-k="idle_n" id="idleH" hidden title="วันที่รถไม่ได้วิ่งงาน · ขาว = ว่าง · เหลือง = ไม่มีคนขับ · แดง = ไม่พร้อม">วันที่ไม่มีงาน</th><th class="n" data-k="trips">เที่ยว</th><th class="n" data-k="drops">Drop</th></tr></thead>
         <tbody id="rows"></tbody></table></div></section>
     <section class="panel c12" id="pplP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายชื่อ พขร.</h3><span class="s2" id="pSub"></span></div>
       <div class="chips" id="pplChips"></div></div>
@@ -7034,7 +7037,17 @@ function render(){
 }
 // ── กดหัวคอลัมน์เพื่อเรียง: กดครั้งแรก น้อย→มาก (ตัวเลข = มาก→น้อย) · กดซ้ำ = กลับด้าน · ช่องว่างอยู่ท้ายเสมอ ──
 const SORT = {carsH: {k: '', d: 1}, pplH: {k: '', d: 1}};
-const NUMK = {trips: 1, drops: 1};
+const NUMK = {trips: 1, drops: 1, idle_n: 1};
+const IDC = {free: 'background:#fff;border:1px solid #d1d5db;color:#374151', nodriver: 'background:#fef3c7;border:1px solid #fcd34d;color:#92400e',
+             down: 'background:#fee2e2;border:1px solid #fca5a5;color:#991b1b'};
+function idleCell(x){
+  if(!MULTI) return '';
+  const l = x.idle || [];
+  return '<td style="white-space:normal;min-width:180px">' + (l.length ? '<b style="font-size:12px">' + l.length + ' วัน</b> ' + l.map(i => {
+    const d = i[0].slice(8, 10) + '/' + i[0].slice(5, 7), t = (K[i[1]] || K.free).t + (i[2] ? ' · ' + i[2] : '');
+    return '<span data-tip="' + esc(d + ' — ' + t) + '" style="display:inline-block;margin:1px;padding:0 5px;border-radius:5px;font-size:11.5px;' + (IDC[i[1]] || IDC.free) + '">' + d + '</span>'; }).join('')
+    : '<span class="code" style="color:#15803d">วิ่งงานทุกวัน</span>') + '</td>';
+}
 function sortList(list, id, order){
   const st = SORT[id]; if(!st.k) return list;
   const val = x => st.k === 'kind' ? order.indexOf(x.kind) : (x[st.k] == null ? '' : x[st.k]);
@@ -7078,11 +7091,13 @@ function drawRows(){
     (!q || (x.car + ' ' + x.plate + ' ' + x.why + ' ' + K[x.kind].t + ' ' + x.area + ' ' + x.vtype).toLowerCase().includes(q))), 'carsH', ORDER);
   sortMark('carsH');
   chips(FC, K, 'carChips');
-  document.getElementById('rowSub').textContent = list.length + ' คัน' + (q || Object.keys(FC).length ? ' (จาก ' + REP.rows.length + ')' : '');
+  document.getElementById('rowSub').textContent = list.length + ' คัน' + (q || Object.keys(FC).length ? ' (จาก ' + REP.rows.length + ')' : '') +
+    (MULTI ? '' : ' · เลือก “7 วัน” หรือช่วงหลายวัน เพื่อดูว่ารถไม่มีงานวันไหน');
+  document.getElementById('idleH').hidden = !MULTI;
   document.getElementById('rows').innerHTML = list.map(x =>
     '<tr><td><b>' + esc(x.car) + '</b></td><td>' + esc(x.area) + '</td><td>' + esc(x.vtype) + '</td><td class="m-hide">' + esc(x.plate) + '</td>' +
-    '<td><span class="st"><i style="background:' + K[x.kind].c + '"></i>' + K[x.kind].t + '</span>' + days(x) + '</td><td>' + esc(x.why) + (x.why && x.code ? '<span class="code">' + esc(x.code) + '</span>' : '') + '</td>' +
-    '<td class="n">' + (x.trips || '–') + '</td><td class="n">' + (x.drops || '–') + '</td></tr>').join('') || '<tr><td colspan="8" class="empty">ไม่พบรถที่ตรงกับคำค้น</td></tr>';
+    '<td><span class="st"><i style="background:' + K[x.kind].c + '"></i>' + K[x.kind].t + '</span>' + days(x) + '</td><td>' + esc(x.why) + (x.why && x.code ? '<span class="code">' + esc(x.code) + '</span>' : '') + '</td>' + idleCell(x) +
+    '<td class="n">' + (x.trips || '–') + '</td><td class="n">' + (x.drops || '–') + '</td></tr>').join('') || '<tr><td colspan="9" class="empty">ไม่พบรถที่ตรงกับคำค้น</td></tr>';
 }
 function markPreset(){
   const f = document.getElementById('dFrom').value, t = document.getElementById('dTo').value;
