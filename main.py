@@ -4018,6 +4018,8 @@ READY_CAR_TAB    = os.environ.get("READY_CAR_TAB", "ข้อมูลรถ")
 READY_DRIVER_TAB = os.environ.get("READY_DRIVER_TAB", "ข้อมูลพขร.")
 # แถวแรกของข้อมูล (เลขแถวในชีต) — แถวระหว่างหัวตารางกับแถวนี้ไม่ใช่รถ/คนที่ต้องนับ
 READY_CAR_FIRST_ROW    = int(os.environ.get("READY_CAR_FIRST_ROW", "20") or 0)
+# รถสำรอง: อยู่ในแท็บข้อมูลรถ แต่ไม่นับรวมรถพร้อมใช้ (หน้ารถ/คนพร้อมใช้อ่านทุกแถว แล้วข้ามคันเหล่านี้) — ตั้ง READY_SPARE_CARS ที่ Vercel ได้ คั่นด้วย ,
+READY_SPARE_CARS       = [x.strip() for x in os.environ.get("READY_SPARE_CARS", "NO.418,PTL.457").split(",") if x.strip()]
 # พขร.: นับจากคอลัมน์ "สถานะ" = พนักงาน (เหมือนกรองในชีต) ไม่ใช้เลขแถว เพราะพนักงานอยู่ปนกับคนลาออกตั้งแต่ใต้หัวตาราง
 READY_DRIVER_FIRST_ROW = int(os.environ.get("READY_DRIVER_FIRST_ROW", "0") or 0)
 READY_DRIVER_STATUS    = os.environ.get("READY_DRIVER_STATUS", "พนักงาน")   # นับเฉพาะ พขร. ที่คอลัมน์ "สถานะ" เป็นค่านี้
@@ -4627,7 +4629,9 @@ def build_ready_report(date_iso: str, plan_rows: list, target: float, stored_row
     notes: list = []
 
     # ── รถ ──
-    cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], date_iso, READY_CAR_FIRST_ROW)
+    cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], date_iso, 0)      # ทุกแถว (เดิมเริ่มแถว 20 ทำให้ PTL.402 หาย)
+    spare_keys = {_car_key(x) for x in READY_SPARE_CARS}
+    spare: dict = {}
     if cs["note"]:
         notes.append(cs["note"])
     legend = dict(cs["legend"])
@@ -4641,6 +4645,9 @@ def build_ready_report(date_iso: str, plan_rows: list, target: float, stored_row
         if not _CAR_RE.match(car):
             continue
         key = _car_key(car)
+        if key in spare_keys:                 # รถสำรอง ไม่นับรวมรถพร้อมใช้
+            spare.setdefault(key, car)
+            continue
         if key in seen:                       # ชีตมีรถคันเดียวกันหลายแถว (เช่น ตารางเรียงข้างกัน) นับครั้งเดียว
             continue
         seen.add(key)
@@ -4669,9 +4676,12 @@ def build_ready_report(date_iso: str, plan_rows: list, target: float, stored_row
     if busy_down:
         notes.append(f"มี {len(busy_down)} คันที่ชีตลงว่าไม่พร้อมใช้ แต่มีงานในแผนงานวันนั้น — นับเป็นไม่พร้อมใช้ ตรวจชีตอีกครั้ง: "
                      + ", ".join(busy_down[:8]))
-    ghost = sorted(set(trips) - seen)
+    ghost = sorted(set(trips) - seen - set(spare))
     if ghost:
         notes.append(f"มี {len(ghost)} คันที่มีงานในแผนงาน แต่ไม่มีในแท็บ “{READY_CAR_TAB}”: " + ", ".join(ghost[:8]))
+    spare_busy = [spare[k] for k in sorted(spare) if k in trips]
+    if spare_busy:
+        notes.append(f"รถสำรองมีงานวันนี้ (ไม่นับรวมรถพร้อมใช้): " + ", ".join(spare_busy))
 
     by_kind = lambda k: [c for c in cars if c["kind"] == k]
     run, free, nodrv, down = by_kind("run"), by_kind("free"), by_kind("nodriver"), by_kind("down")
