@@ -5163,9 +5163,12 @@ def _clean_perms(perms) -> set:
 def users_list(request: Request):
     """รายชื่อผู้ใช้ทั้งหมด (ไม่ส่งรหัสผ่านออกไป)"""
     try:
-        rows, hdr, cols = _users_sheet(_users_ws())
+        rows, hdr, cols = _with_retry(lambda: _users_sheet(_users_ws()))
     except Exception as e:
-        raise HTTPException(502, f"เปิดแท็บ “{USERS_TAB}” ไม่ได้ — {type(e).__name__} (ต้องแชร์ไฟล์ให้บัญชีของเว็บเป็นผู้แก้ไข)")
+        code = getattr(getattr(e, "response", None), "status_code", 0)
+        if code == 429:
+            raise HTTPException(503, "Google จำกัดจำนวนครั้งที่อ่านชีตชั่วคราว — รอ 1 นาทีแล้วกดรีเฟรช")
+        raise HTTPException(502, f"เปิดแท็บ “{USERS_TAB}” ไม่ได้ — {type(e).__name__} {code or ''} (ต้องแชร์ไฟล์ให้บัญชีของเว็บเป็นผู้แก้ไข)")
     out = []
     for r in rows[hdr + 1:]:
         cell = lambda n: r[n].strip() if n is not None and n < len(r) else ""
@@ -5335,9 +5338,9 @@ def _cfg_get(key: str) -> str:
     if hit and time() - hit[0] < 60:
         return hit[1]
     try:
-        rows = _cfg_ws().get_all_values()
+        rows = _with_retry(lambda: _cfg_ws().get_all_values())
     except Exception:
-        rows = []
+        return hit[1] if hit else ""          # อ่านไม่ได้ชั่วคราว = ใช้ค่าเดิม ไม่จำค่าว่างไว้
     val = next((r[1] for r in rows[1:] if len(r) > 1 and r[0] == key), "")
     _cfg_cache[key] = (time(), val)
     return val
@@ -5705,7 +5708,7 @@ document.getElementById('gen').onclick = () => {
   const cs = 'abcdefghjkmnpqrstuvwxyz23456789', a = new Uint32Array(10); crypto.getRandomValues(a);
   const i = document.getElementById('nPw'); i.value = [...a].map(x => cs[x % cs.length]).join(''); i.type = 'text'; document.getElementById('eye').textContent = 'ซ่อน';
 };
-load(); health();
+load().finally(health);           // ตรวจชีตหลังโหลดรายชื่อเสร็จ ไม่ยิงพร้อมกัน (กันโควตา Google)
 </script>
 </body>
 </html>"""
