@@ -4216,23 +4216,110 @@ def _depot_date(v: str) -> str:
         return ""
 
 
+def _depot_cols(cs: dict) -> list:
+    """[(ชื่อคลัง, คอลัมน์สถานะ, คอลัมน์วันหมดอายุ)] จากหัวตารางแท็บข้อมูลรถ"""
+    head = [re.sub(r"\s+", " ", str(h or "")).strip() for h in cs["head"]]
+    out = []
+    for i, h in enumerate(head):
+        if h.startswith("วันหมดอายุ"):
+            name = h[len("วันหมดอายุ"):].strip()
+            st = next((j for j, x in enumerate(head) if x == name), None)
+            if name and st is not None:
+                out.append((name, st, i))
+    return out
+
+
+class DepotItem(BaseModel):
+    car: str
+    old_status: str = ""
+    old_exp: str = ""
+
+
+class DepotEdit(BaseModel):
+    depot: str
+    items: list[DepotItem]
+    status: Optional[str] = None      # None = ไม่เปลี่ยน
+    exp: Optional[str] = None         # YYYY-MM-DD · "" = ล้าง · None = ไม่เปลี่ยน
+    by: str = ""
+
+
+@app.post("/api/plan/depot-pass", include_in_schema=False)
+def depot_pass_edit(p: DepotEdit):
+    """เขียนสถานะคลัง / วันหมดอายุ ลงแท็บข้อมูลรถ (เฉพาะ 2 คอลัมน์ของคลังนั้น) · ค่าในชีตเปลี่ยนไปแล้ว = ไม่เขียนทับ · จดประวัติ StatusLog"""
+    block = _status_block()
+    if block:
+        raise HTTPException(403, block)
+    if not p.by.strip():
+        raise HTTPException(400, "ใส่ชื่อผู้แก้ก่อน")
+    if not p.items or len(p.items) > 200 or (p.status is None and p.exp is None):
+        raise HTTPException(400, "ข้อมูลไม่ครบ")
+    new_exp = None
+    if p.exp is not None:
+        if p.exp.strip():
+            try:
+                new_exp = datetime.strptime(p.exp.strip(), "%Y-%m-%d").strftime("%d/%m/%Y")
+            except ValueError:
+                raise HTTPException(400, "วันหมดอายุไม่ถูกต้อง")
+        else:
+            new_exp = ""
+    tab = READY_CAR_TAB
+    qt = "'" + tab.replace("'", "''") + "'"
+    try:
+        sh = _status_file()
+        grid = gspread.utils.fill_gaps(sh.values_get(qt).get("values", []))
+        _sheet_cache[f"{STATUS_SHEET_ID}:{tab}"] = (time(), grid)
+        cs = _ready_sheet(tab, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
+    except gspread.exceptions.APIError as e:
+        raise HTTPException(*_quota_msg(e))
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บข้อมูลรถไม่ได้ — {type(e).__name__}")
+    dep = next((d for d in _depot_cols(cs) if d[0] == p.depot), None)
+    if not dep:
+        raise HTTPException(404, f"ไม่พบคลัง “{p.depot}” ในแท็บข้อมูลรถ")
+    _, sc, ec = dep
+    rows = {r["key"]: r for r in cs["rows"]}
+    data, logs, conflicts = [], [], []
+    now = _thai_now().strftime("%Y-%m-%d %H:%M:%S")
+    for it in p.items:
+        r = rows.get(it.car.strip())
+        if not r:
+            conflicts.append({"car": it.car, "why": "ไม่พบในแท็บข้อมูลรถ"})
+            continue
+        cur_s, cur_e = _cell(r["cells"], sc), _cell(r["cells"], ec)
+        if cur_s != it.old_status.strip() or cur_e != it.old_exp.strip():
+            conflicts.append({"car": it.car, "why": f"ในชีตเป็น “{cur_s or 'ว่าง'} · {cur_e or 'ว่าง'}” แล้ว"})
+            continue
+        for col, old, new, lab in ((sc, cur_s, p.status, p.depot), (ec, cur_e, new_exp, "วันหมดอายุ " + p.depot)):
+            if new is None or new.strip() == old:
+                continue
+            a1 = gspread.utils.rowcol_to_a1(r["row"], col + 1)
+            data.append({"range": qt + "!" + a1, "values": [[new.strip()]]})
+            logs.append([now, p.by.strip()[:40], tab, it.car.strip(), lab, a1, old, new.strip()])
+    if data:
+        try:
+            sh.values_batch_update({"valueInputOption": "RAW", "data": data})
+        except gspread.exceptions.APIError as e:
+            raise HTTPException(*_quota_msg(e))
+        except Exception as e:
+            raise HTTPException(502, f"เขียนไม่ได้ — {type(e).__name__}")
+        _drop_sheet_cache(STATUS_SHEET_ID, tab)
+        try:
+            sh.values_append(f"'{STATUS_LOG_TAB}'!A1", {"valueInputOption": "RAW"}, {"values": logs})
+        except Exception:
+            pass
+    return {"ok": True, "cells": len(data), "conflicts": conflicts}
+
+
 @app.get("/api/plan/depot-pass", include_in_schema=False)
 def depot_pass():
     """รถแต่ละคันผ่านเข้าคลังไหนได้บ้าง + วันหมดอายุ · เตือนหมดอายุแล้ว / ใกล้หมด (ภายใน DEPOT_WARN_DAYS วัน) — อ่านอย่างเดียว"""
     cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
     if not cs["head"]:
         raise HTTPException(502, cs["note"] or "อ่านแท็บข้อมูลรถไม่ได้")
-    head = [re.sub(r"\s+", " ", str(h or "")).strip() for h in cs["head"]]
-    depots = []                                   # [(ชื่อคลัง, คอลัมน์สถานะ, คอลัมน์วันหมดอายุ)]
-    for i, h in enumerate(head):
-        if h.startswith("วันหมดอายุ"):
-            name = h[len("วันหมดอายุ"):].strip()
-            st = next((j for j, x in enumerate(head) if x == name), None)
-            if name and st is not None:
-                depots.append((name, st, i))
+    depots = _depot_cols(cs)
     today = _today_thai()
     soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DEPOT_WARN_DAYS)).strftime("%Y-%m-%d")
-    cars, alerts, seen = [], [], set()
+    cars, alerts, seen, opts = [], [], set(), {}
     for r in cs["rows"]:
         car = r["key"]
         if not _CAR_RE.match(car) or _car_key(car) in seen:
@@ -4248,12 +4335,16 @@ def depot_pass():
             if ok and exp:
                 level = "expired" if exp < today else "soon" if exp <= soon else ""
             items[name] = {"status": status, "ok": ok, "exp": exp, "exp_raw": exp_raw, "level": level}
+            if status:
+                opts.setdefault(name, set()).add(status)
             if level:
                 alerts.append({"car": car, "depot": name, "exp": exp, "level": level,
                                "days": (datetime.strptime(exp, "%Y-%m-%d") - datetime.strptime(today, "%Y-%m-%d")).days})
         cars.append({"car": car, "items": items})
     alerts.sort(key=lambda a: (a["exp"], a["car"]))
-    return {"depots": [d[0] for d in depots], "cars": cars, "alerts": alerts, "today": today, "warn_days": DEPOT_WARN_DAYS}
+    options = {d[0]: sorted(opts.get(d[0], set()) | {"ผ่าน", "ไม่ผ่าน"}) for d in depots}
+    return {"depots": [d[0] for d in depots], "cars": cars, "alerts": alerts, "today": today, "warn_days": DEPOT_WARN_DAYS,
+            "options": options, "block": _status_block()}
 
 
 # ─── แก้สถานะรถ/พขร. รายวันจากหน้าแผนงาน ────────────────────────────────────────
@@ -7552,6 +7643,18 @@ PLAN_HTML = """<!doctype html>
   #depotBox .dlg{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut,#6b7280)}
   #depotBox .dlg b{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
   #depotBox .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
+  #depotBox td.dp{cursor:pointer}
+  #depotBox td.dp:hover{outline:2px solid #2563eb;outline-offset:-2px}
+  #depotBox .nm label{cursor:pointer}
+  .dpb{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit;font-size:13px}
+  .dpb.pri{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:700}
+  .dpb:disabled{opacity:.5;cursor:default}
+  #dpPop{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:60;display:flex;align-items:center;justify-content:center;padding:16px}
+  #dpPop .bx{background:var(--card);color:var(--ink);border-radius:14px;padding:16px;width:380px;max-width:100%;font-size:14px;max-height:90vh;overflow:auto}
+  #dpPop .hd{display:flex;justify-content:space-between;font-weight:800;font-size:15px}
+  #dpPop .hd button{border:0;background:none;font-size:16px;cursor:pointer;color:var(--ink)}
+  #dpPop label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:8px 0}
+  #dpPop select,#dpPop input{padding:6px 8px;border:1px solid var(--line);border-radius:8px;min-width:190px;font:inherit}
   #depotBox .wn ul{margin:4px 0 0;padding-left:18px}
   #depotBox #dpQ{padding:6px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 8px;min-width:200px}
   #ahPop .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:700;font-size:16px;margin-bottom:6px}
@@ -8358,6 +8461,46 @@ if(AHONLY) setTimeout(() => {                         // รอให้ตั�
   document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
   (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); });
 }, 0);
+const DP_SEL = new Set();
+function dpEdit(j, cars, dep){
+  if(!cars.length) return;
+  const old = document.getElementById('dpPop'); if(old) old.remove();
+  const one = cars.length === 1 && dep, d0 = dep || j.depots[0], NL = String.fromCharCode(10);
+  const p = document.createElement('div'); p.id = 'dpPop';
+  const item = (c, d) => (j.cars.find(x => x.car === c) || {items: {}}).items[d] || {};
+  p.innerHTML = '<div class="bx"><div class="hd"><span>⛽ แก้สถานะเข้าคลัง</span><button type="button" data-x="1">✕</button></div>' +
+    '<p><b>' + (cars.length > 1 ? cars.length + ' คัน: ' : '') + esc(cars.join(', ')) + '</b></p>' +
+    '<label>คลัง <select id="dpD">' + j.depots.map(d => '<option' + (d === d0 ? ' selected' : '') + (one && d !== d0 ? ' disabled' : '') + '>' + esc(d) + '</option>').join('') + '</select></label>' +
+    '<label>สถานะ <select id="dpS"></select></label>' +
+    '<label>วันหมดอายุ <input type="date" id="dpE"></label>' +
+    (one ? '' : '<p class="mut">“ไม่เปลี่ยน” / เว้นวันที่ว่าง = คงค่าเดิมของแต่ละคัน</p>') +
+    '<label>ชื่อผู้แก้ <input id="dpBy" value="' + esc(ahByName()) + '" placeholder="ต้องใส่"></label>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button type="button" class="dpb" data-x="1">ยกเลิก</button><button type="button" class="dpb pri" id="dpSave">💾 บันทึก</button></div></div>';
+  document.body.appendChild(p);
+  const fill = () => { const d = p.querySelector('#dpD').value, it = one ? item(cars[0], d) : {};
+    p.querySelector('#dpS').innerHTML = (one ? '' : '<option value="__keep">— ไม่เปลี่ยน —</option>') + (j.options[d] || ['ผ่าน', 'ไม่ผ่าน']).map(o => '<option' + (o === it.status ? ' selected' : '') + '>' + esc(o) + '</option>').join('');
+    p.querySelector('#dpE').value = it.exp || ''; };
+  fill(); p.querySelector('#dpD').onchange = fill;
+  p.addEventListener('click', e => { if(e.target === p || e.target.closest('[data-x]')) p.remove(); });
+  p.querySelector('#dpSave').onclick = async () => {
+    const by = p.querySelector('#dpBy').value.trim();
+    if(!by){ p.querySelector('#dpBy').focus(); toast('ใส่ชื่อผู้แก้ก่อน', true); return; }
+    try{ localStorage.setItem('gb_plan_editor', by); }catch(e){}
+    const d = p.querySelector('#dpD').value, sv = p.querySelector('#dpS').value, ev = p.querySelector('#dpE').value;
+    const body = {depot: d, by: by, status: sv === '__keep' ? null : sv, exp: one ? ev : (ev || null),
+      items: cars.map(c => { const it = item(c, d); return {car: c, old_status: it.status || '', old_exp: it.exp_raw || ''}; })};
+    if(body.status === null && body.exp === null){ toast('ยังไม่ได้เลือกอะไรให้เปลี่ยน', true); return; }
+    const b = p.querySelector('#dpSave'); b.disabled = true; b.textContent = '⏳ กำลังบันทึก…';
+    try{
+      const r = await fetch('/api/plan/depot-pass', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      const x = await r.json(); if(!r.ok) throw new Error(x.detail || r.status);
+      p.remove();
+      if(x.conflicts.length) alert('บันทึกแล้ว ' + x.cells + ' ช่อง · ไม่ได้เขียนทับ ' + x.conflicts.length + ' คัน:' + NL + x.conflicts.map(c => c.car + ' — ' + c.why).join(NL));
+      else toast('บันทึกแล้ว ' + x.cells + ' ช่อง');
+      DP_SEL.clear(); loadDepot();
+    }catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '💾 บันทึก'; }
+  };
+}
 async function loadDepot(){
   let box = document.getElementById('depotBox');
   if(!box){ box = document.createElement('div'); box.id = 'depotBox'; document.body.appendChild(box); }
@@ -8376,18 +8519,27 @@ async function loadDepot(){
       '</span></div>').join('') +
     '<div class="dlg">' + CC.map(k => '<span><b style="background:' + k[2] + '"></b>' + k[1] + '</span>').join('') + '</div></div>' +
     (j.alerts.length ? '<p class="dwn">' + (nEx ? '🔴 หมดอายุแล้ว ' + nEx + ' ช่อง ' : '') + (nSo ? '🟠 จะหมดภายใน ' + j.warn_days + ' วัน ' + nSo + ' ช่อง' : '') + ' — ดูช่องสีในตารางด้านล่าง</p>' : '');
-  const cell = it => !it ? '<td></td>' : '<td class="dp ' + (it.ok ? 'ok' : 'no') + (it.level ? ' ' + it.level : '') + '" title="' + esc(it.status + (it.exp_raw ? ' · หมดอายุ ' + it.exp_raw : '')) + '">' +
+  const cell = (it, c, d) => !it ? '<td></td>' : '<td data-car="' + esc(c) + '" data-dep="' + esc(d) + '" class="dp ' + (it.ok ? 'ok' : 'no') + (it.level ? ' ' + it.level : '') + '" title="' + esc(it.status + (it.exp_raw ? ' · หมดอายุ ' + it.exp_raw : '')) + '">' +
     (it.ok ? '✓ ผ่าน' : esc(it.status || '–')) + (it.exp ? '<br><small>' + fd(it.exp) + '</small>' : '') + '</td>';
   const draw = () => {
     const qq = ((document.getElementById('dpQ') || {}).value || '').toLowerCase();
     const list = j.cars.filter(c => !qq || c.car.toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
-    box.querySelector('tbody').innerHTML = list.map(c => '<tr><td class="nm">' + esc(c.car) + '</td>' + j.depots.map(d => cell(c.items[d])).join('') + '</tr>').join('');
+    box.querySelector('tbody').innerHTML = list.map(c => '<tr><td class="nm"><label><input type="checkbox" class="dpc" value="' + esc(c.car) + '"' + (DP_SEL.has(c.car) ? ' checked' : '') + '> ' + esc(c.car) + '</label></td>' +
+      j.depots.map(d => cell(c.items[d], c.car, d)).join('') + '</tr>').join('');
+    dpCount();
   };
+  const dpCount = () => { const b = box.querySelector('#dpBulk'); b.textContent = '✏️ แก้ที่ติ๊กไว้ (' + DP_SEL.size + ' คัน)'; b.disabled = !DP_SEL.size; };
   box.innerHTML = '<div class="bx"><div class="hd"><span>⛽ สถานะเข้าคลังแก๊ส</span></div>' + al +
-    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ" autocomplete="off" value="' + esc(q) + '"></div>' +
+    (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
+    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ" autocomplete="off" value="' + esc(q) + '"> <button type="button" class="dpb" id="dpAll">☑ เลือกทุกคันที่เห็น</button> <button type="button" class="dpb" id="dpNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dpBulk"></button></div>' +
     '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
-    '<p class="tipd">ข้อมูลจากแท็บ “ข้อมูลรถ” (อ่านอย่างเดียว) · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน · แก้ที่ชีต</p></div>';
+    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
   box.querySelector('#dpQ').addEventListener('input', draw);
+  box.querySelector('#dpAll').onclick = () => { box.querySelectorAll('.dpc').forEach(x => DP_SEL.add(x.value)); draw(); };
+  box.querySelector('#dpNone').onclick = () => { DP_SEL.clear(); draw(); };
+  box.querySelector('#dpBulk').onclick = () => dpEdit(j, [...DP_SEL], '');
+  box.querySelector('tbody').addEventListener('change', e => { const x = e.target.closest('.dpc'); if(!x) return; x.checked ? DP_SEL.add(x.value) : DP_SEL.delete(x.value); dpCount(); });
+  box.querySelector('tbody').addEventListener('click', e => { const t = e.target.closest('td.dp'); if(t) dpEdit(j, [t.dataset.car], t.dataset.dep); });
   draw();
 }
 function updateCarBar(){
