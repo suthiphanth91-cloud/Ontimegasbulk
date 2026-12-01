@@ -7542,6 +7542,16 @@ PLAN_HTML = """<!doctype html>
   #depotBox td.dp.soon{background:#ffedd5;color:#9a3412}
   #depotBox td.dp.expired{background:#fee2e2;color:#991b1b}
   #depotBox .wn{background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:8px 12px}
+  #depotBox .dch{margin:8px 0 10px;display:flex;flex-direction:column;gap:6px}
+  #depotBox .dr{display:flex;align-items:center;gap:8px}
+  #depotBox .dl{width:80px;font-weight:700;flex:none}
+  #depotBox .db{flex:1;display:flex;gap:2px;height:22px}
+  #depotBox .db i{display:flex;align-items:center;justify-content:center;color:#fff;font-style:normal;font-size:11.5px;font-weight:700;min-width:22px}
+  #depotBox .db i:first-child{border-radius:4px 0 0 4px}
+  #depotBox .db i:last-child{border-radius:0 4px 4px 0}
+  #depotBox .dlg{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut,#6b7280)}
+  #depotBox .dlg b{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+  #depotBox .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
   #depotBox .wn ul{margin:4px 0 0;padding-left:18px}
   #depotBox #dpQ{padding:6px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 8px;min-width:200px}
   #ahPop .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:700;font-size:16px;margin-bottom:6px}
@@ -8356,10 +8366,16 @@ async function loadDepot(){
   catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านสถานะเข้าคลังแก๊สไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
   const q = (document.getElementById('dpQ') || {}).value || '';
   const fd = s => s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : '';
-  const al = j.alerts.length ? '<div class="wn" style="margin:8px 0"><b>⏰ ใบผ่านคลังหมดอายุ / ใกล้หมด (ภายใน ' + j.warn_days + ' วัน) ' + j.alerts.length + ' รายการ</b><ul>' +
-    j.alerts.map(a => '<li>' + (a.level === 'expired' ? '🔴 ' : '🟠 ') + esc(a.car) + ' · ' + esc(a.depot) + ' — ' + fd(a.exp) +
-      (a.level === 'expired' ? ' (หมดแล้ว ' + (-a.days) + ' วัน)' : a.days === 0 ? ' (หมดวันนี้)' : ' (อีก ' + a.days + ' วัน)') + '</li>').join('') + '</ul></div>'
-    : '<p class="tipd" style="color:#15803d">✅ ไม่มีใบผ่านคลังที่หมดอายุหรือจะหมดภายใน ' + j.warn_days + ' วัน</p>';
+  const CC = [['ok', 'ผ่าน', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['expired', 'หมดอายุแล้ว', '#dc2626'], ['no', 'ไม่ผ่าน', '#9ca3af']];
+  const cnt = j.depots.map(d => { const c = {ok: 0, soon: 0, expired: 0, no: 0};
+    j.cars.forEach(x => { const it = x.items[d]; if(!it) return; c[it.level || (it.ok ? 'ok' : 'no')]++; }); return [d, c]; });
+  const tot = Math.max(1, ...cnt.map(x => x[1].ok + x[1].soon + x[1].expired + x[1].no));
+  const nEx = j.alerts.filter(a => a.level === 'expired').length, nSo = j.alerts.length - nEx;
+  const al = '<div class="dch">' + cnt.map(([d, c]) => '<div class="dr"><span class="dl">' + esc(d) + '</span><span class="db">' +
+      CC.filter(k => c[k[0]]).map(k => '<i style="width:' + (c[k[0]] / tot * 100) + '%;background:' + k[2] + '" data-tip="' + esc(d + ' · ' + k[1] + ' ' + c[k[0]] + ' คัน') + '">' + c[k[0]] + '</i>').join('') +
+      '</span></div>').join('') +
+    '<div class="dlg">' + CC.map(k => '<span><b style="background:' + k[2] + '"></b>' + k[1] + '</span>').join('') + '</div></div>' +
+    (j.alerts.length ? '<p class="dwn">' + (nEx ? '🔴 หมดอายุแล้ว ' + nEx + ' ช่อง ' : '') + (nSo ? '🟠 จะหมดภายใน ' + j.warn_days + ' วัน ' + nSo + ' ช่อง' : '') + ' — ดูช่องสีในตารางด้านล่าง</p>' : '');
   const cell = it => !it ? '<td></td>' : '<td class="dp ' + (it.ok ? 'ok' : 'no') + (it.level ? ' ' + it.level : '') + '" title="' + esc(it.status + (it.exp_raw ? ' · หมดอายุ ' + it.exp_raw : '')) + '">' +
     (it.ok ? '✓ ผ่าน' : esc(it.status || '–')) + (it.exp ? '<br><small>' + fd(it.exp) + '</small>' : '') + '</td>';
   const draw = () => {
