@@ -235,7 +235,7 @@ EXTRA_PAGES = {"/plan/people": "plan", "/plan/cars": "plan"}
 MENU_GROUPS = [
     (None, [("/", "🚛 เช็กรถ", "car")]),
     ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "คนพร้อมรับงาน", "plan"), ("/plan/cars", "รถพร้อมใช้", "plan")]),
-    ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "Dashboard", "ready")]),
+    ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "รายงาน รถพร้อมใช้", "ready")]),
 ]
 ADMIN_MENU = [("/users", "👥 ผู้ใช้")]                 # หน้าของผู้ดูแล (โชว์ในเมนูเฉพาะผู้ดูแล) — /settings เข้าจากลิงก์ในหน้าเดิม
 PAGE_PERMS = tuple(p["key"] for p in PAGES)
