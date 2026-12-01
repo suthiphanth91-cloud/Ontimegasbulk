@@ -4198,6 +4198,64 @@ def _ready_sheet(tab: str, need: list, date_iso: str, first_row: int = 0, sid: s
             "day_col": col, "days": days}
 
 
+# ─── สถานะเข้าคลังแก๊ส (แท็บข้อมูลรถ: คู่คอลัมน์ "คลัง" + "วันหมดอายุ คลัง") ─────────────────
+DEPOT_WARN_DAYS = int(os.environ.get("DEPOT_WARN_DAYS", "2") or 2)    # เตือนล่วงหน้ากี่วันก่อนหมดอายุ
+
+
+def _depot_date(v: str) -> str:
+    """วันที่แบบ 23/05/2027 หรือ 14/7/2570 (ปี พ.ศ.) → 2027-05-23 · อ่านไม่ได้ = ค่าว่าง"""
+    m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", str(v).strip())
+    if not m:
+        return ""
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if y > 2400:
+        y -= 543
+    try:
+        return datetime(y, mo, d).strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+@app.get("/api/plan/depot-pass", include_in_schema=False)
+def depot_pass():
+    """รถแต่ละคันผ่านเข้าคลังไหนได้บ้าง + วันหมดอายุ · เตือนหมดอายุแล้ว / ใกล้หมด (ภายใน DEPOT_WARN_DAYS วัน) — อ่านอย่างเดียว"""
+    cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
+    if not cs["head"]:
+        raise HTTPException(502, cs["note"] or "อ่านแท็บข้อมูลรถไม่ได้")
+    head = [re.sub(r"\s+", " ", str(h or "")).strip() for h in cs["head"]]
+    depots = []                                   # [(ชื่อคลัง, คอลัมน์สถานะ, คอลัมน์วันหมดอายุ)]
+    for i, h in enumerate(head):
+        if h.startswith("วันหมดอายุ"):
+            name = h[len("วันหมดอายุ"):].strip()
+            st = next((j for j, x in enumerate(head) if x == name), None)
+            if name and st is not None:
+                depots.append((name, st, i))
+    today = _today_thai()
+    soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DEPOT_WARN_DAYS)).strftime("%Y-%m-%d")
+    cars, alerts, seen = [], [], set()
+    for r in cs["rows"]:
+        car = r["key"]
+        if not _CAR_RE.match(car) or _car_key(car) in seen:
+            continue
+        seen.add(_car_key(car))
+        items = {}
+        for name, st, ex in depots:
+            status = _cell(r["cells"], st)
+            exp_raw = _cell(r["cells"], ex)
+            exp = _depot_date(exp_raw)
+            ok = status.replace(" ", "") == "ผ่าน"
+            level = ""
+            if ok and exp:
+                level = "expired" if exp < today else "soon" if exp <= soon else ""
+            items[name] = {"status": status, "ok": ok, "exp": exp, "exp_raw": exp_raw, "level": level}
+            if level:
+                alerts.append({"car": car, "depot": name, "exp": exp, "level": level,
+                               "days": (datetime.strptime(exp, "%Y-%m-%d") - datetime.strptime(today, "%Y-%m-%d")).days})
+        cars.append({"car": car, "items": items})
+    alerts.sort(key=lambda a: (a["exp"], a["car"]))
+    return {"depots": [d[0] for d in depots], "cars": cars, "alerts": alerts, "today": today, "warn_days": DEPOT_WARN_DAYS}
+
+
 # ─── แก้สถานะรถ/พขร. รายวันจากหน้าแผนงาน ────────────────────────────────────────
 # เขียนลงไฟล์ "ข้อมูลรถ+พขร (แก๊สบัลค์)" ตัวจริง ตั้งแต่ 2026-11-27 (เดิมใช้สำเนา DEMO 1xsVtlB8…)
 # ไฟล์เดียวกับที่หน้า รถ/คนพร้อมใช้ อ่าน → ที่แก้บนเว็บเห็นทุกหน้า · ถ้าจะใช้ไฟล์อื่น ตั้ง STATUS_SHEET_OVERRIDE
@@ -7471,6 +7529,21 @@ PLAN_HTML = """<!doctype html>
   body.ahonly #ahPop{position:static;background:none;padding:14px;display:block;z-index:auto}
   body.ahonly #ahPop .bx{box-shadow:none;border:1px solid var(--line)}
   body.ahonly #ahPop [data-x],body.ahonly #ahPop .tabs{display:none}
+  #depotBox{padding:0 14px 20px}
+  #depotBox .bx{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px;font-size:13px}
+  #depotBox .hd{font-weight:800;font-size:15px;margin-bottom:6px}
+  #depotBox .tw{overflow:auto;max-height:60vh}
+  #depotBox table{border-collapse:collapse;width:100%}
+  #depotBox th,#depotBox td{border-bottom:1px solid var(--line);padding:4px 8px;text-align:center;white-space:nowrap}
+  #depotBox thead th{position:sticky;top:0;background:var(--card);z-index:2}
+  #depotBox .nm{text-align:left;font-weight:700;position:sticky;left:0;background:var(--card)}
+  #depotBox td.dp.ok{color:#1d4ed8;font-weight:700}
+  #depotBox td.dp.no{color:#b91c1c}
+  #depotBox td.dp.soon{background:#ffedd5;color:#9a3412}
+  #depotBox td.dp.expired{background:#fee2e2;color:#991b1b}
+  #depotBox .wn{background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:8px 12px}
+  #depotBox .wn ul{margin:4px 0 0;padding-left:18px}
+  #depotBox #dpQ{padding:6px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 8px;min-width:200px}
   #ahPop .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:700;font-size:16px;margin-bottom:6px}
   #ahPop .hd button{border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
   #ahPop .tw{overflow:auto;max-height:70vh;border:1px solid var(--line);border-radius:10px}
@@ -8273,8 +8346,34 @@ const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพ
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO()));
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); });
 }, 0);
+async function loadDepot(){
+  let box = document.getElementById('depotBox');
+  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; document.body.appendChild(box); }
+  box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดสถานะเข้าคลังแก๊ส…</p></div>';
+  let j; try{ const r = await fetch('/api/plan/depot-pass'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
+  catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านสถานะเข้าคลังแก๊สไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
+  const q = (document.getElementById('dpQ') || {}).value || '';
+  const fd = s => s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : '';
+  const al = j.alerts.length ? '<div class="wn" style="margin:8px 0"><b>⏰ ใบผ่านคลังหมดอายุ / ใกล้หมด (ภายใน ' + j.warn_days + ' วัน) ' + j.alerts.length + ' รายการ</b><ul>' +
+    j.alerts.map(a => '<li>' + (a.level === 'expired' ? '🔴 ' : '🟠 ') + esc(a.car) + ' · ' + esc(a.depot) + ' — ' + fd(a.exp) +
+      (a.level === 'expired' ? ' (หมดแล้ว ' + (-a.days) + ' วัน)' : a.days === 0 ? ' (หมดวันนี้)' : ' (อีก ' + a.days + ' วัน)') + '</li>').join('') + '</ul></div>'
+    : '<p class="tipd" style="color:#15803d">✅ ไม่มีใบผ่านคลังที่หมดอายุหรือจะหมดภายใน ' + j.warn_days + ' วัน</p>';
+  const cell = it => !it ? '<td></td>' : '<td class="dp ' + (it.ok ? 'ok' : 'no') + (it.level ? ' ' + it.level : '') + '" title="' + esc(it.status + (it.exp_raw ? ' · หมดอายุ ' + it.exp_raw : '')) + '">' +
+    (it.ok ? '✓ ผ่าน' : esc(it.status || '–')) + (it.exp ? '<br><small>' + fd(it.exp) + '</small>' : '') + '</td>';
+  const draw = () => {
+    const qq = ((document.getElementById('dpQ') || {}).value || '').toLowerCase();
+    const list = j.cars.filter(c => !qq || c.car.toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
+    box.querySelector('tbody').innerHTML = list.map(c => '<tr><td class="nm">' + esc(c.car) + '</td>' + j.depots.map(d => cell(c.items[d])).join('') + '</tr>').join('');
+  };
+  box.innerHTML = '<div class="bx"><div class="hd"><span>⛽ สถานะเข้าคลังแก๊ส</span></div>' + al +
+    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ" autocomplete="off" value="' + esc(q) + '"></div>' +
+    '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
+    '<p class="tipd">ข้อมูลจากแท็บ “ข้อมูลรถ” (อ่านอย่างเดียว) · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน · แก้ที่ชีต</p></div>';
+  box.querySelector('#dpQ').addEventListener('input', draw);
+  draw();
+}
 function updateCarBar(){
   const bar = document.getElementById('carbar');
   if(!bar || !DATA) return;
