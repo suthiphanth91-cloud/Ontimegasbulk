@@ -8309,8 +8309,6 @@ function updateCarBar(){
       ' <a href="#" id="stRetry">ลองใหม่</a></p>' : (!STATUS || STATUS.date !== DATA.date ? '<p class="tipd">⏳ กำลังโหลดสถานะรถ/พขร.…</p>' : '')) +
     (STATUS && STATUS.date === DATA.date && STATUS.notes && STATUS.notes.length ? '<p class="tipd" style="color:#b45309">⚠ ' + STATUS.notes.map(esc).join(' · ') + '</p>' : '') +
     (ok && AH_WARN ? '<a class="ahb wn" href="/plan/cars" style="display:block;text-decoration:none">⚠ สถานะรถ/พขร. ต้องแก้ ' + AH_WARN + ' จุด</a>' : '') +
-    (ok ? '<input class="drvq" id="drvQ" list="drvList" placeholder="🔍 ลงลา/สถานะ พขร. (พิมพ์ชื่อ)" autocomplete="off">' +
-      '<datalist id="drvList">' + Object.keys(STATUS.drivers).sort((a, b) => a.localeCompare(b, 'th')).map(nm => '<option value="' + esc(nm) + '"></option>').join('') + '</datalist>' : '') +
     '<h4>🟢 ว่าง (' + free.length + ')</h4>' + (free.length ? '<div class="g2">' + free.map(k => chip(k, 'f', '')).join('') + '</div>' : '<div class="mut">ไม่มีรถว่าง</div>') +
     (nd.length ? '<h4>🟠 ไม่มีคนขับ (' + nd.length + ')</h4><div class="g2">' + nd.map(k => chip(k, 'n', drvOff(k) ? '👤✕' : '')).join('') + '</div>' : '') +
     (off.length ? '<h4>🔴 ไม่พร้อม (' + off.length + ')</h4><div class="g2">' + off.map(k => chip(k, 'x', '')).join('') + '</div>' : '') +
