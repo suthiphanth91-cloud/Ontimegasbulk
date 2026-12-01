@@ -229,6 +229,14 @@ PAGES = [
     # {"key": "fuel", "head": "รายงานน้ำมัน", "alias": (), "menu": "⛽ รายงานน้ำมัน", "path": "/fuel",
     #  "api": ("/api/report/fuel",), "inherit": "report"},
 ]
+# หน้าย่อยที่ใช้สิทธิ์ของหน้าอื่น: ตารางสถานะ พขร./รถ ทั้งเดือน (แก้ลงชีตได้ → สิทธิ์แผนงาน)
+EXTRA_PAGES = {"/plan/people": "plan", "/plan/cars": "plan"}
+# เมนูซ้าย: (หัวกลุ่ม หรือ None = ลิงก์เดี่ยว, [(path, ชื่อ, สิทธิ์)])
+MENU_GROUPS = [
+    (None, [("/", "🚛 เช็กรถ", "car")]),
+    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "คนพร้อมรับงาน", "plan"), ("/plan/cars", "รถพร้อมใช้", "plan")]),
+    ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "Dashboard", "ready")]),
+]
 ADMIN_MENU = [("/users", "👥 ผู้ใช้")]                 # หน้าของผู้ดูแล (โชว์ในเมนูเฉพาะผู้ดูแล) — /settings เข้าจากลิงก์ในหน้าเดิม
 PAGE_PERMS = tuple(p["key"] for p in PAGES)
 PERMS_ALL  = frozenset(PAGE_PERMS + ("admin",))
@@ -326,7 +334,7 @@ def _need_perm(path: str) -> str:
     """หน้า/API นี้ต้องมีสิทธิ์อะไร: key ของหน้าใน PAGES / "" (ทุกคน) / admin (ผู้ดูแล: ตั้งค่า, จัดการผู้ใช้ ฯลฯ)"""
     if path in ("/logout", "/favicon.ico"):
         return ""
-    page = next((p["key"] for p in PAGES if p["path"] == path), None)
+    page = next((p["key"] for p in PAGES if p["path"] == path), None) or EXTRA_PAGES.get(path)
     if page:
         return page
     api = next((k for a, k in _PERM_API if path == a or path.startswith(a + "/")), None)
@@ -397,13 +405,44 @@ def _perms_of(token: str):
     return None
 
 
+_MENU_EXTRA = """  <style>
+  .side details.mg{display:flex;flex-direction:column}
+  .side details.mg>summary{list-style:none;cursor:pointer;user-select:none}
+  .side details.mg>summary::-webkit-details-marker{display:none}
+  .side details.mg>summary::after{content:'▾';margin-left:auto;font-size:11px;opacity:.6;transition:transform .15s}
+  .side details.mg:not([open])>summary::after{transform:rotate(-90deg)}
+  .side .mgh.in{color:#2563eb}
+  .side .menu.sub{font-size:13px;font-weight:600;padding-left:26px}
+  @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} }
+  </style>
+  <script>
+  (function(){ var k = 'gb_menu_closed', c = {}; try{ c = JSON.parse(localStorage.getItem(k) || '{}'); }catch(e){}
+    var mob = window.matchMedia('(max-width:820px)').matches;
+    document.querySelectorAll('.side details.mg').forEach(function(d){
+      if(!mob && c[d.dataset.g] && !d.querySelector('.menu.on')) d.open = false;
+      d.addEventListener('toggle', function(){ c[d.dataset.g] = !d.open; try{ localStorage.setItem(k, JSON.stringify(c)); }catch(e){} });
+    }); })();
+  </script>
+"""
+
+
 def _nav(html: str, request: Request) -> str:
     """เมนูซ้ายจากทะเบียน PAGES — โชว์เฉพาะหน้าที่คนนี้มีสิทธิ์ และไฮไลต์หน้าที่เปิดอยู่"""
     perms = getattr(request.state, "perms", PERMS_ALL)
     here = request.url.path
-    items = [(p["path"], p["menu"]) for p in PAGES if p["key"] in perms]
-    items += [(u, t) for u, t in ADMIN_MENU if "admin" in perms]
-    menu = "".join(f'  <a class="menu{" on" if u == here else ""}" href="{u}">{t}</a>\n' for u, t in items)
+    link = lambda u, t, cls="menu": f'  <a class="{cls}{" on" if u == here else ""}" href="{u}">{t}</a>\n'
+    menu = ""
+    for gi, (title, links) in enumerate(MENU_GROUPS):
+        ok = [(u, t) for u, t, k in links if k in perms]
+        if not ok:
+            continue
+        if title is None:
+            menu += "".join(link(u, t) for u, t in ok)
+            continue
+        menu += (f'  <details class="mg" data-g="{gi}" open><summary class="menu mgh{" in" if any(u == here for u, _ in ok) else ""}">{title}</summary>\n'
+                 + "".join(link(u, t, "menu sub") for u, t in ok) + '  </details>\n')
+    menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
+    menu += _MENU_EXTRA
     side = ('<aside class="side">\n' + menu +
             '  <a class="menu out" href="/logout" title="ออกจากระบบ">🚪<span>ออกจากระบบ</span></a>\n</aside>')
     html = re.sub(r'<aside class="side">.*?</aside>', lambda _m: side, html, count=1, flags=re.S)
@@ -4908,6 +4947,16 @@ def plan_page(request: Request):
     return _nav(PLAN_HTML, request)
 
 
+@app.get("/plan/people", response_class=HTMLResponse, include_in_schema=False)
+def plan_people_page(request: Request):
+    return _nav(PLAN_HTML.replace("<body>", '<body class="ahonly" data-ahtab="driver">', 1), request)
+
+
+@app.get("/plan/cars", response_class=HTMLResponse, include_in_schema=False)
+def plan_cars_page(request: Request):
+    return _nav(PLAN_HTML.replace("<body>", '<body class="ahonly" data-ahtab="car">', 1), request)
+
+
 @app.get("/login", response_class=HTMLResponse, include_in_schema=False)
 def login_page(error: str = ""):
     if not _app_password():
@@ -7415,6 +7464,10 @@ PLAN_HTML = """<!doctype html>
   .carbar .ahb{width:100%;font:inherit;font-size:13px;font-weight:600;padding:6px 8px;border-radius:8px;border:1px solid #93c5fd;background:#eff6ff;color:#1e3a8a;cursor:pointer;margin:2px 0 4px}
   #ahPop{position:fixed;inset:0;z-index:75;background:rgba(0,0,0,.35);display:flex;align-items:flex-start;justify-content:center;padding:24px 12px;overflow:auto}
   #ahPop .bx{background:var(--card);color:var(--ink);border-radius:14px;padding:14px;max-width:100%;box-shadow:0 10px 30px rgba(0,0,0,.3);font-size:13px}
+  body.ahonly>header,body.ahonly>main{display:none}
+  body.ahonly #ahPop{position:static;background:none;padding:14px;display:block;z-index:auto}
+  body.ahonly #ahPop .bx{box-shadow:none;border:1px solid var(--line)}
+  body.ahonly #ahPop [data-x],body.ahonly #ahPop .tabs{display:none}
   #ahPop .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:700;font-size:16px;margin-bottom:6px}
   #ahPop .hd button{border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
   #ahPop .tw{overflow:auto;max-height:70vh;border:1px solid var(--line);border-radius:10px}
@@ -7865,6 +7918,7 @@ document.addEventListener('change', e => {                // ค้นชื่�
 document.addEventListener('keydown', e => { if(e.key === 'Escape' && document.getElementById('stPop')){ closeStatus(); e.stopImmediatePropagation(); } });
 // ── ดูล่วงหน้า: ตารางรถ/พขร. ที่ไม่พร้อม 14 วันข้างหน้า (กดช่อง = ไปวันนั้นเพื่อจัดรถ/แก้สถานะ) ──
 const TH_DOW = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
+function ahTitle(){ return AHONLY ? (AHONLY === 'car' ? '🚛 รถพร้อมใช้' : '👤 คนพร้อมรับงาน') : '📅 สถานะรถ / พขร.'; }
 function closeAhead(){ const p = document.getElementById('ahPop'); if(p) p.remove(); }
 let AH = null, AH_ALL = true, AH_Q = '';               // ข้อมูลล่วงหน้าที่โหลดไว้ · แสดงทุกคัน/ทุกคน · คำค้น
 let AH_SORT = 'car', AH_DIR = 1;                       // เรียงตาม: car = เบอร์รถ · name = ชื่อ · 1 = น้อย→มาก
@@ -7874,7 +7928,7 @@ function drawAhead(){
   const p = document.getElementById('ahPop'), j = AH; if(!p || !j) return;
   const bx = p.querySelector('.bx');
   if(!bx.querySelector('#ahT')){
-    bx.innerHTML = '<div class="hd"><span>📅 สถานะรถ / พขร. — ' + ahMonth(j.days[0]) + '</span><button type="button" data-x="1" title="ปิด">✕</button></div>' +
+    bx.innerHTML = '<div class="hd"><span>' + ahTitle() + ' — ' + ahMonth(j.days[0]) + '</span><button type="button" data-x="1" title="ปิด">✕</button></div>' +
       '<div class="nav"><button type="button" data-nav="-1">◀ เดือนก่อน</button><button type="button" data-nav="0">เดือนนี้</button>' +
       '<button type="button" data-nav="1">เดือนถัดไป ▶</button><input type="month" id="ahFrom" value="' + AH_FROM.slice(0, 7) + '" title="เลือกเดือน"></div>' +
       (j.missing.length ? '<p class="tipd" style="color:#b45309">⚠ ยังไม่มีคอลัมน์ในชีต ' + j.missing.length + ' วัน (' + dmy(j.missing[0]) + ' เป็นต้นไป) — เพิ่มคอลัมน์เดือนนั้นในไฟล์ข้อมูลรถ+พขร ก่อน</p>' : '') +
@@ -8158,12 +8212,12 @@ async function openAhead(from){
   closeAhead(); closeStatus();
   from = (from || (DATA && DATA.date) || todayISO()).slice(0, 7) + '-01'; AH_FROM = from; AH = null;
   const p = document.createElement('div'); p.id = 'ahPop';
-  p.innerHTML = '<div class="bx"><div class="hd"><span>📅 สถานะรถ / พขร. — ' + ahMonth(from) + '</span><button type="button" data-x="1">✕</button></div>' +
+  p.innerHTML = '<div class="bx"><div class="hd"><span>' + ahTitle() + ' — ' + ahMonth(from) + '</span><button type="button" data-x="1">✕</button></div>' +
     '<div class="nav"><button type="button" data-nav="-1">◀ เดือนก่อน</button><button type="button" data-nav="0">เดือนนี้</button>' +
       '<button type="button" data-nav="1">เดือนถัดไป ▶</button><input type="month" id="ahFrom" value="' + AH_FROM.slice(0, 7) + '" title="เลือกเดือน"></div>' + '<p class="mut">⏳ กำลังโหลด…</p></div>';
   document.body.appendChild(p);
   p.addEventListener('click', e => {
-    if(e.target === p || e.target.closest('[data-x]')){ closeAhead(); return; }
+    if(!AHONLY && (e.target === p || e.target.closest('[data-x]'))){ closeAhead(); return; }
     const wl = e.target.closest('li[data-wk]');
     if(wl){ AH_TAB = wl.dataset.wk; AH_Q = wl.dataset.wq; AH_BRUSH = null; p.querySelector('.bx').innerHTML = ''; drawAhead(); return; }
     const so = e.target.closest('[data-sort]');
@@ -8211,7 +8265,13 @@ async function openAhead(from){
   const tw = p.querySelector('#ahT'), th = tw && tw.querySelector('th.cur');
   if(th) tw.scrollLeft = Math.max(0, th.offsetLeft - 260);
 }
-document.addEventListener('keydown', e => { if(e.key === 'Escape' && !document.getElementById('stPop')) closeAhead(); });
+document.addEventListener('keydown', e => { if(e.key === 'Escape' && !document.getElementById('stPop') && !AHONLY) closeAhead(); });
+const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพร้อมรับงาน / รถพร้อมใช้: ตารางสถานะเต็มหน้า ไม่มีปุ่มปิด
+if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
+  AH_TAB = AHONLY; AH_ALL = true;
+  document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO()));
+}, 0);
 function updateCarBar(){
   const bar = document.getElementById('carbar');
   if(!bar || !DATA) return;
@@ -8248,7 +8308,7 @@ function updateCarBar(){
     (STATUS_ERR && STATUS_ERR.date === DATA.date ? '<p class="tipd" style="color:#b91c1c">⚠ อ่านสถานะรถ/พขร. จากไฟล์ข้อมูลรถ+พขร ไม่ได้: ' + esc(STATUS_ERR.msg) +
       ' <a href="#" id="stRetry">ลองใหม่</a></p>' : (!STATUS || STATUS.date !== DATA.date ? '<p class="tipd">⏳ กำลังโหลดสถานะรถ/พขร.…</p>' : '')) +
     (STATUS && STATUS.date === DATA.date && STATUS.notes && STATUS.notes.length ? '<p class="tipd" style="color:#b45309">⚠ ' + STATUS.notes.map(esc).join(' · ') + '</p>' : '') +
-    (ok ? '<button type="button" class="ahb' + (AH_WARN ? ' wn' : '') + '" id="ahBtn">📅 สถานะรถ / พขร. ทั้งเดือน — รถซ่อม / คนลา' + (AH_WARN ? ' · ⚠ ต้องแก้ ' + AH_WARN + ' จุด' : '') + '</button>' : '') +
+    (ok && AH_WARN ? '<a class="ahb wn" href="/plan/cars" style="display:block;text-decoration:none">⚠ สถานะรถ/พขร. ต้องแก้ ' + AH_WARN + ' จุด</a>' : '') +
     (ok ? '<input class="drvq" id="drvQ" list="drvList" placeholder="🔍 ลงลา/สถานะ พขร. (พิมพ์ชื่อ)" autocomplete="off">' +
       '<datalist id="drvList">' + Object.keys(STATUS.drivers).sort((a, b) => a.localeCompare(b, 'th')).map(nm => '<option value="' + esc(nm) + '"></option>').join('') + '</datalist>' : '') +
     '<h4>🟢 ว่าง (' + free.length + ')</h4>' + (free.length ? '<div class="g2">' + free.map(k => chip(k, 'f', '')).join('') + '</div>' : '<div class="mut">ไม่มีรถว่าง</div>') +
