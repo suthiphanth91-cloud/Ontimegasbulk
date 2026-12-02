@@ -4233,14 +4233,9 @@ DRV_DOC_START = os.environ.get("DRV_DOC_START", "สถานะใบอนุ�
 _DOC_BAD = ("หมดอายุ", "ไม่มี", "ยังเข้าไม่ได้", "ไม่ผ่าน", "ยังไม่")
 
 
-@app.get("/api/plan/driver-docs", include_in_schema=False)
-def driver_docs():
-    """แท็บข้อมูลพขร.: ทุกคอลัมน์ตั้งแต่กลุ่ม “สถานะใบอนุญาต” ไปจนก่อนคอลัมน์วันที่รายวัน — จัดตามหัวกลุ่ม · อ่านอย่างเดียว"""
+def _doc_layout(grid: list) -> dict:
+    """ตารางแท็บข้อมูลพขร. → {h, name_col, st_col, car_col, cols:[{i, group, name}]}"""
     tab = READY_DRIVER_TAB
-    try:
-        grid = _fetch_sheet(STATUS_SHEET_ID, tab)
-    except Exception as e:
-        raise HTTPException(502, f"อ่านแท็บ “{tab}” ไม่ได้ — {type(e).__name__}")
     h, ix, days = _ready_grid(grid, ["ชื่อ-สกุล"])
     if h is None:
         raise HTTPException(502, f"แท็บ “{tab}” ไม่พบหัวตาราง ชื่อ-สกุล")
@@ -4258,11 +4253,28 @@ def driver_docs():
         name = norm(_cell(grid[h], i))
         if name:
             cols.append({"i": i, "group": grp, "name": name})
-    st_col = next((i for i, c in enumerate(grid[h]) if norm(c) == "สถานะ"), None)
-    car_col = next((i for i, c in enumerate(grid[h]) if norm(c) == "ประจำรถ"), None)
+    return {"h": h, "name_col": ix["ชื่อ-สกุล"], "cols": cols,
+            "st_col": next((i for i, c in enumerate(grid[h]) if norm(c) == "สถานะ"), None),
+            "car_col": next((i for i, c in enumerate(grid[h]) if norm(c) == "ประจำรถ"), None)}
+
+
+_norm_ws = lambda v: re.sub(r"\s+", " ", str(v or "")).strip()
+
+
+@app.get("/api/plan/driver-docs", include_in_schema=False)
+def driver_docs():
+    """แท็บข้อมูลพขร.: ทุกคอลัมน์ตั้งแต่กลุ่ม “สถานะใบอนุญาต” ไปจนก่อนคอลัมน์วันที่รายวัน — จัดตามหัวกลุ่ม"""
+    tab = READY_DRIVER_TAB
+    try:
+        grid = _fetch_sheet(STATUS_SHEET_ID, tab)
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บ “{tab}” ไม่ได้ — {type(e).__name__}")
+    L = _doc_layout(grid)
+    h, cols, st_col, car_col, norm = L["h"], L["cols"], L["st_col"], L["car_col"], _norm_ws
+    ix = {"ชื่อ-สกุล": L["name_col"]}
     today = _today_thai()
     soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DEPOT_WARN_DAYS)).strftime("%Y-%m-%d")
-    people, seen = [], set()
+    people, seen, opts = [], set(), [set() for _ in cols]
     for r in grid[max(h + 1, READY_DRIVER_FIRST_ROW - 1):]:
         nm = norm(_cell(r, ix["ชื่อ-สกุล"]))
         if not nm or nm in seen:
@@ -4283,10 +4295,87 @@ def driver_docs():
             elif any(v.startswith(b) for b in _DOC_BAD):
                 lv = "bad"
             vals.append([v, lv])
+            if v and not d:
+                opts[len(vals) - 1].add(v)
         people.append({"name": nm, "car": norm(_cell(r, car_col)) if car_col is not None else "", "vals": vals})
     people.sort(key=lambda x: x["name"])
-    return {"cols": [{"group": c["group"], "name": c["name"]} for c in cols], "people": people,
-            "today": today, "warn_days": DEPOT_WARN_DAYS}
+    return {"cols": [{"group": c["group"], "name": c["name"], "opts": sorted(o)[:30]} for c, o in zip(cols, opts)], "people": people,
+            "today": today, "warn_days": DEPOT_WARN_DAYS, "block": _status_block()}
+
+
+class DocItem(BaseModel):
+    name: str
+    old: str = ""
+
+
+class DocEdit(BaseModel):
+    col: str                 # ชื่อหัวคอลัมน์ (ตามที่หน้าเว็บเห็น)
+    items: list[DocItem]
+    value: str = ""
+    by: str = ""
+
+
+@app.post("/api/plan/driver-docs", include_in_schema=False)
+def driver_docs_edit(p: DocEdit):
+    """เขียนค่า 1 คอลัมน์ (เฉพาะคอลัมน์ที่กล่องข้อมูลพขร. แสดง) ให้ 1 คนหรือหลายคน · ค่าในชีตเปลี่ยนไปแล้ว = ไม่เขียนทับ · จดประวัติ StatusLog"""
+    block = _status_block()
+    if block:
+        raise HTTPException(403, block)
+    if not p.by.strip():
+        raise HTTPException(400, "ใส่ชื่อผู้แก้ก่อน")
+    if not p.items or len(p.items) > 200:
+        raise HTTPException(400, "ข้อมูลไม่ครบ")
+    tab = READY_DRIVER_TAB
+    qt = "'" + tab.replace("'", "''") + "'"
+    try:
+        sh = _status_file()
+        grid = gspread.utils.fill_gaps(sh.values_get(qt).get("values", []))
+        _sheet_cache[f"{STATUS_SHEET_ID}:{tab}"] = (time(), grid)
+        L = _doc_layout(grid)
+    except HTTPException:
+        raise
+    except gspread.exceptions.APIError as e:
+        raise HTTPException(*_quota_msg(e))
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บ “{tab}” ไม่ได้ — {type(e).__name__}")
+    col = next((c for c in L["cols"] if c["name"] == _norm_ws(p.col)), None)
+    if not col:
+        raise HTTPException(404, f"ไม่พบคอลัมน์ “{p.col}” ในแท็บ “{tab}”")
+    rows = {}
+    for n, r in enumerate(grid[L["h"] + 1:], start=L["h"] + 2):   # เลขแถวในชีต (เริ่ม 1)
+        nm = _norm_ws(_cell(r, L["name_col"]))
+        if nm and nm not in rows:
+            rows[nm] = (n, r)
+    val = p.value.strip()[:200]
+    data, logs, conflicts = [], [], []
+    now = _thai_now().strftime("%Y-%m-%d %H:%M:%S")
+    for it in p.items:
+        hit = rows.get(_norm_ws(it.name))
+        if not hit:
+            conflicts.append({"name": it.name, "why": "ไม่พบในแท็บ"})
+            continue
+        cur = _norm_ws(_cell(hit[1], col["i"]))
+        if cur != _norm_ws(it.old):
+            conflicts.append({"name": it.name, "why": f"ในชีตเป็น “{cur or 'ว่าง'}” แล้ว"})
+            continue
+        if cur == val:
+            continue
+        a1 = gspread.utils.rowcol_to_a1(hit[0], col["i"] + 1)
+        data.append({"range": qt + "!" + a1, "values": [[val]]})
+        logs.append([now, p.by.strip()[:40], tab, _norm_ws(it.name), col["name"], a1, cur, val])
+    if data:
+        try:
+            sh.values_batch_update({"valueInputOption": "RAW", "data": data})
+        except gspread.exceptions.APIError as e:
+            raise HTTPException(*_quota_msg(e))
+        except Exception as e:
+            raise HTTPException(502, f"เขียนไม่ได้ — {type(e).__name__}")
+        _drop_sheet_cache(STATUS_SHEET_ID, tab)
+        try:
+            sh.values_append(f"'{STATUS_LOG_TAB}'!A1", {"valueInputOption": "RAW"}, {"values": logs})
+        except Exception:
+            pass
+    return {"ok": True, "cells": len(data), "conflicts": conflicts}
 
 
 class DepotItem(BaseModel):
@@ -8535,10 +8624,11 @@ async function loadDocs(){
     const ks = j.cols.map((c, k) => k).filter(k => j.cols[k].group === groups[G]);
     box.querySelector('thead').innerHTML = '<tr><th class="nm">ชื่อ-สกุล</th><th>ประจำรถ</th>' + ks.map(k => '<th>' + esc(j.cols[k].name) + '</th>').join('') + '</tr>';
     const list = j.people.filter(p => (!qq || (p.name + ' ' + p.car).toLowerCase().indexOf(qq) >= 0) && (!only || ks.some(k => p.vals[k][1])));
-    box.querySelector('tbody').innerHTML = list.map(p => '<tr><td class="nm">' + esc(p.name) + '</td><td>' + esc(p.car) + '</td>' +
-      ks.map(k => { const v = p.vals[k]; return '<td class="dp' + (v[1] === 'bad' ? ' expired' : v[1] === 'soon' ? ' soon' : '') + '">' + esc(v[0] || '–') + '</td>'; }).join('') + '</tr>').join('') ||
+    box.querySelector('tbody').innerHTML = list.map(p => '<tr><td class="nm"><label><input type="checkbox" class="dcc" value="' + esc(p.name) + '"' + (DC_SEL.has(p.name) ? ' checked' : '') + '> ' + esc(p.name) + '</label></td><td>' + esc(p.car) + '</td>' +
+      ks.map(k => { const v = p.vals[k]; return '<td data-nm="' + esc(p.name) + '" data-k="' + k + '" class="dp' + (v[1] === 'bad' ? ' expired' : v[1] === 'soon' ? ' soon' : '') + '">' + esc(v[0] || '–') + '</td>'; }).join('') + '</tr>').join('') ||
       '<tr><td colspan="' + (ks.length + 2) + '" class="mut">ไม่มีรายการ</td></tr>';
     box.querySelectorAll('[data-g]').forEach(b => b.classList.toggle('pri', +b.dataset.g === G));
+    const bb = box.querySelector('#dcBulk'); bb.textContent = '✏️ แก้ที่ติ๊กไว้ (' + DC_SEL.size + ' คน)'; bb.disabled = !DC_SEL.size;
     const CC = [['ok', 'ปกติ', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['bad', 'หมดอายุ / ไม่มี / ยังไม่ได้', '#dc2626'], ['emp', 'ว่าง', '#d1d5db']];
     const tot = Math.max(1, j.people.length);
     box.querySelector('#dcChart').innerHTML = ks.map(k => { const c = {ok: 0, soon: 0, bad: 0, emp: 0};
@@ -8552,13 +8642,62 @@ async function loadDocs(){
       return '<button type="button" class="dpb" data-g="' + i + '">' + esc(g) + (n ? ' <b style="color:#dc2626">⚠ ' + n + '</b>' : '') + '</button>'; }).join('') + '</div>' +
     '<div class="dch" id="dcChart"></div>' +
     '<div class="tl"><input id="dcQ" type="search" placeholder="🔍 ค้นชื่อ / เบอร์รถ" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:200px"> ' +
-    '<label style="font-size:13px"><input type="checkbox" id="dcBad"> เฉพาะคนที่มีรายการต้องดู</label></div>' +
+    '<label style="font-size:13px"><input type="checkbox" id="dcBad"> เฉพาะคนที่มีรายการต้องดู</label> ' +
+    '<button type="button" class="dpb" id="dcAll">☑ เลือกทุกคนที่เห็น</button> <button type="button" class="dpb" id="dcNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dcBulk"></button></div>' +
+    (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
     '<div class="tw"><table><thead></thead><tbody></tbody></table></div>' +
-    '<p class="tipd">ข้อมูลจากแท็บ “ข้อมูลพขร.” (เฉพาะสถานะพนักงาน · อ่านอย่างเดียว แก้ที่ชีต) · แดง = หมดอายุ / ไม่มี / ยังเข้าไม่ได้ · ส้ม = ใกล้หมด (ภายใน ' + j.warn_days + ' วัน)</p></div>';
+    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคน · ติ๊กหลายคนแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลพขร.” ทันที (ประวัติอยู่ในแท็บ StatusLog) · เฉพาะสถานะพนักงาน · แดง = หมดอายุ / ไม่มี / ยังเข้าไม่ได้ · ส้ม = ใกล้หมด (ภายใน ' + j.warn_days + ' วัน)</p></div>';
   box.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { G = +b.dataset.g; draw(); });
   box.querySelector('#dcQ').addEventListener('input', draw);
   box.querySelector('#dcBad').addEventListener('change', draw);
+  box.querySelector('#dcAll').onclick = () => { box.querySelectorAll('.dcc').forEach(x => DC_SEL.add(x.value)); draw(); };
+  box.querySelector('#dcNone').onclick = () => { DC_SEL.clear(); draw(); };
+  box.querySelector('#dcBulk').onclick = () => dcEdit(j, [...DC_SEL], -1, groups[G]);
+  box.querySelector('tbody').addEventListener('change', e => { const x = e.target.closest('.dcc'); if(!x) return; x.checked ? DC_SEL.add(x.value) : DC_SEL.delete(x.value); draw(); });
+  box.querySelector('tbody').addEventListener('click', e => { const t = e.target.closest('td.dp'); if(t) dcEdit(j, [t.dataset.nm], +t.dataset.k, groups[G]); });
   draw();
+}
+const DC_SEL = new Set();
+function dcEdit(j, names, k0, grp){
+  if(!names.length) return;
+  const old = document.getElementById('dpPop'); if(old) old.remove();
+  const one = names.length === 1 && k0 >= 0, NL = String.fromCharCode(10);
+  const ks = j.cols.map((c, k) => k).filter(k => j.cols[k].group === grp), kk = k0 >= 0 ? k0 : ks[0];
+  const val = (nm, k) => ((j.people.find(x => x.name === nm) || {vals: []}).vals[k] || [''])[0];
+  const isDate = k => j.cols[k].name.indexOf('วัน') >= 0;
+  const toIso = v => { const m = /^([0-9]{1,2})[/]([0-9]{1,2})[/]([0-9]{4})$/.exec(v || ''); if(!m) return ''; let y = +m[3]; if(y > 2400) y -= 543;
+    return y + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2); };
+  const p = document.createElement('div'); p.id = 'dpPop';
+  p.innerHTML = '<div class="bx"><div class="hd"><span>🪪 แก้ข้อมูลพขร.</span><button type="button" data-x="1">✕</button></div>' +
+    '<p><b>' + (names.length > 1 ? names.length + ' คน: ' : '') + esc(names.join(', ')) + '</b></p>' +
+    '<label>ช่อง <select id="dcK">' + ks.map(k => '<option value="' + k + '"' + (k === kk ? ' selected' : '') + (one && k !== kk ? ' disabled' : '') + '>' + esc(j.cols[k].name) + '</option>').join('') + '</select></label>' +
+    '<label>ค่าใหม่ <span id="dcV"></span></label>' +
+    '<label>ชื่อผู้แก้ <input id="dpBy" value="' + esc(ahByName()) + '" placeholder="ต้องใส่"></label>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button type="button" class="dpb" data-x="1">ยกเลิก</button><button type="button" class="dpb pri" id="dpSave">💾 บันทึก</button></div></div>';
+  document.body.appendChild(p);
+  const fill = () => { const k = +p.querySelector('#dcK').value, cur = one ? val(names[0], k) : '';
+    p.querySelector('#dcV').innerHTML = isDate(k) ? '<input type="date" id="dcIn" value="' + toIso(cur) + '">'
+      : '<input id="dcIn" list="dcOpts" value="' + esc(cur) + '" placeholder="เลือกหรือพิมพ์"><datalist id="dcOpts">' + (j.cols[k].opts || []).map(o => '<option value="' + esc(o) + '">').join('') + '</datalist>'; };
+  fill(); p.querySelector('#dcK').onchange = fill;
+  p.addEventListener('click', e => { if(e.target === p || e.target.closest('[data-x]')) p.remove(); });
+  p.querySelector('#dpSave').onclick = async () => {
+    const by = p.querySelector('#dpBy').value.trim();
+    if(!by){ p.querySelector('#dpBy').focus(); toast('ใส่ชื่อผู้แก้ก่อน', true); return; }
+    try{ localStorage.setItem('gb_plan_editor', by); }catch(e){}
+    const k = +p.querySelector('#dcK').value; let v = p.querySelector('#dcIn').value.trim();
+    if(isDate(k) && v) v = v.slice(8, 10) + '/' + v.slice(5, 7) + '/' + v.slice(0, 4);
+    if(!one && !v){ toast('ใส่ค่าใหม่ก่อน', true); return; }
+    const b = p.querySelector('#dpSave'); b.disabled = true; b.textContent = '⏳ กำลังบันทึก…';
+    try{
+      const r = await fetch('/api/plan/driver-docs', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({col: j.cols[k].name, value: v, by: by, items: names.map(n => ({name: n, old: val(n, k)}))})});
+      const x = await r.json(); if(!r.ok) throw new Error(x.detail || r.status);
+      p.remove();
+      if(x.conflicts.length) alert('บันทึกแล้ว ' + x.cells + ' ช่อง · ไม่ได้เขียนทับ ' + x.conflicts.length + ' คน:' + NL + x.conflicts.map(c => c.name + ' — ' + c.why).join(NL));
+      else toast('บันทึกแล้ว ' + x.cells + ' ช่อง');
+      DC_SEL.clear(); loadDocs();
+    }catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '💾 บันทึก'; }
+  };
 }
 const DP_SEL = new Set();
 function dpEdit(j, cars, dep){
