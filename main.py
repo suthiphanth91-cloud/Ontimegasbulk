@@ -8539,10 +8539,18 @@ async function loadDocs(){
       ks.map(k => { const v = p.vals[k]; return '<td class="dp' + (v[1] === 'bad' ? ' expired' : v[1] === 'soon' ? ' soon' : '') + '">' + esc(v[0] || '–') + '</td>'; }).join('') + '</tr>').join('') ||
       '<tr><td colspan="' + (ks.length + 2) + '" class="mut">ไม่มีรายการ</td></tr>';
     box.querySelectorAll('[data-g]').forEach(b => b.classList.toggle('pri', +b.dataset.g === G));
+    const CC = [['ok', 'ปกติ', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['bad', 'หมดอายุ / ไม่มี / ยังไม่ได้', '#dc2626'], ['emp', 'ว่าง', '#d1d5db']];
+    const tot = Math.max(1, j.people.length);
+    box.querySelector('#dcChart').innerHTML = ks.map(k => { const c = {ok: 0, soon: 0, bad: 0, emp: 0};
+      j.people.forEach(p => { const v = p.vals[k]; c[v[1] || (v[0] ? 'ok' : 'emp')]++; });
+      return '<div class="dr"><span class="dl" style="width:220px;white-space:normal;font-size:12px">' + esc(j.cols[k].name) + '</span><span class="db">' +
+        CC.filter(x => c[x[0]]).map(x => '<i style="width:' + (c[x[0]] / tot * 100) + '%;background:' + x[2] + (x[0] === 'emp' ? ';color:#374151' : '') + '" data-tip="' + esc(j.cols[k].name + ' · ' + x[1] + ' ' + c[x[0]] + ' คน') + '">' + c[x[0]] + '</i>').join('') + '</span></div>'; }).join('') +
+      '<div class="dlg">' + CC.map(x => '<span><b style="background:' + x[2] + '"></b>' + x[1] + '</span>').join('') + '</div>';
   };
   box.innerHTML = '<div class="bx"><div class="hd"><span>🪪 ข้อมูลพขร.</span></div>' +
     '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + groups.map((g, i) => { const n = bad(i);
       return '<button type="button" class="dpb" data-g="' + i + '">' + esc(g) + (n ? ' <b style="color:#dc2626">⚠ ' + n + '</b>' : '') + '</button>'; }).join('') + '</div>' +
+    '<div class="dch" id="dcChart"></div>' +
     '<div class="tl"><input id="dcQ" type="search" placeholder="🔍 ค้นชื่อ / เบอร์รถ" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:200px"> ' +
     '<label style="font-size:13px"><input type="checkbox" id="dcBad"> เฉพาะคนที่มีรายการต้องดู</label></div>' +
     '<div class="tw"><table><thead></thead><tbody></tbody></table></div>' +
