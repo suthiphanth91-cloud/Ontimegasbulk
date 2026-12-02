@@ -457,7 +457,7 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
   #notiP .ni.expired b.d{color:#b91c1c}
   #notiC{position:fixed;top:12px;right:12px;width:330px;max-width:calc(100vw - 24px);z-index:85;display:flex;flex-direction:column;gap:10px;max-height:calc(100vh - 24px);overflow:auto;padding:2px}
   #notiC .nbar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;border-radius:12px;padding:7px 10px;font-weight:700;font-size:13px}
-  #notiC .nbar button{background:#dc2626;color:#fff;border:0;border-radius:999px;padding:5px 12px;font:inherit;font-weight:700;cursor:pointer}
+  #notiC .nbar button{white-space:nowrap;background:#dc2626;color:#fff;border:0;border-radius:999px;padding:5px 10px;font:inherit;font-weight:700;cursor:pointer}
   #notiC .nc{background:#faf5ff;color:#111827;border:1px solid #ddd6fe;border-left:5px solid #7c3aed;border-radius:14px;padding:12px 14px;box-shadow:0 8px 22px rgba(76,29,149,.18);font-size:13px}
   #notiC .nc.expired{border-left-color:#dc2626;background:#fff5f5;border-color:#fecaca}
   #notiC .nt{display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:800;color:#6d28d9}
@@ -503,7 +503,7 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
       });
       if(J) draw(); else p.innerHTML = '<p style="padding:14px">⏳ กำลังโหลด…</p>';
     }
-    document.getElementById('notiBtn').addEventListener('click', function(ev){ ev.preventDefault(); open(); });
+    document.getElementById('notiBtn').addEventListener('click', function(ev){ ev.preventDefault(); try{ sessionStorage.removeItem('gb_noti_hide'); }catch(x){} if(J) cards(); open(); });
     var KIND = location.pathname === '/plan/cars' ? 'car' : 'driver';
     fetch('/api/plan/notify?kind=' + KIND).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
       if(!j) return; J = j;
@@ -521,13 +521,17 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
     var T0 = new Date(), HM = ('0' + T0.getHours()).slice(-2) + ':' + ('0' + T0.getMinutes()).slice(-2);
     function cards(){
       var a = acks(), l = J.items.filter(function(x){ return !a[key(x)]; });
-      var c = document.getElementById('notiC');
-      if(!l.length){ if(c) c.remove(); return; }
+      var c = document.getElementById('notiC'), hid = false;
+      try{ hid = sessionStorage.getItem('gb_noti_hide') === '1'; }catch(x){}
+      if(!l.length || hid){ if(c) c.remove(); return; }
       if(!c){ c = document.createElement('div'); c.id = 'notiC'; document.body.appendChild(c);
         c.addEventListener('click', function(ev){
+          if(ev.target.closest('[data-nhide]')){ try{ sessionStorage.setItem('gb_noti_hide', '1'); }catch(x){} c.remove(); return; }
           var b = ev.target.closest('[data-ack]'); if(b){ var a2 = acks(), l2 = J.items.filter(function(x){ return !a2[key(x)]; }); ack(b.dataset.ack === 'all' ? l2 : [l2[+b.dataset.ack]]); }
         }); }
-      c.innerHTML = (l.length > SHOW ? '<div class="nbar"><span>⛔ รอยืนยันอีก ' + (l.length - SHOW) + ' รายการ</span><button type="button" data-ack="all">รับทราบทั้งหมด</button></div>' : '') +
+      c.innerHTML = '<div class="nbar"><span>' + (l.length > SHOW ? '⛔ รอยืนยันอีก ' + (l.length - SHOW) + ' รายการ' : '🔔 แจ้งเตือน ' + l.length + ' รายการ') + '</span><span style="display:flex;gap:6px">' +
+        (l.length > 1 ? '<button type="button" data-ack="all">รับทราบทั้งหมด</button>' : '') +
+        '<button type="button" data-nhide="1" title="ปิดแจ้งเตือนไว้ก่อน (เปิดใหม่ได้ที่ 🔔 แจ้งเตือน)" style="background:#6b7280">✕ ปิด</button></span></div>' +
         l.slice(0, SHOW).map(function(x, i){
           var ex = x.level === 'expired';
           return '<div class="nc ' + x.level + '"><div class="nt"><span>' + (ex ? '⛔ หมดอายุแล้ว' : '⏰ ใกล้หมดอายุ') + '</span><small>แจ้ง ' + HM + ' น.</small></div>' +
