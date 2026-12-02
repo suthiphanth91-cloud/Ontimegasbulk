@@ -4543,6 +4543,24 @@ def car_info():
     cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
     if not cs["head"]:
         raise HTTPException(502, cs["note"] or "อ่านแท็บข้อมูลรถไม่ได้")
+    cols = _car_info_cols(cs)
+    spare = {_car_key(c) for c in READY_SPARE_CARS}
+    cars, seen, opts = [], set(), [set() for _ in cols]
+    for r in cs["rows"]:
+        car = r["key"]
+        if not _CAR_RE.match(car) or _car_key(car) in seen:
+            continue
+        seen.add(_car_key(car))
+        vals = [_cell(r["cells"], i) for _, i in cols]
+        for k, v in enumerate(vals):
+            if v:
+                opts[k].add(v)
+        cars.append({"car": car, "spare": _car_key(car) in spare, "vals": vals})
+    return {"cols": [c[0] for c in cols], "cars": cars, "opts": [sorted(o)[:40] for o in opts], "block": _status_block()}
+
+
+def _car_info_cols(cs: dict) -> list:
+    """[(ชื่อหัว, คอลัมน์)] ของ CAR_INFO_COLS ที่มีในแท็บข้อมูลรถ"""
     head = [_norm_ws(h) for h in cs["head"]]
     cols = []
     for want in CAR_INFO_COLS:
@@ -4551,15 +4569,78 @@ def car_info():
             i = next((k for k, h in enumerate(head) if h.startswith(want) and not h.startswith("วันหมดอายุ")), None)
         if i is not None and i not in [c[1] for c in cols]:
             cols.append((head[i], i))
-    spare = {_car_key(c) for c in READY_SPARE_CARS}
-    cars, seen = [], set()
+    return cols
+
+
+class CarInfoItem(BaseModel):
+    car: str
+    old: str = ""
+
+
+class CarInfoEdit(BaseModel):
+    col: str
+    items: list[CarInfoItem]
+    value: str = ""
+    by: str = ""
+
+
+@app.post("/api/plan/car-info", include_in_schema=False)
+def car_info_edit(p: CarInfoEdit):
+    """เขียนค่า 1 คอลัมน์ข้อมูลรถ (ทะเบียน/น้ำหนัก/น้ำหนักรถเบา/สายแก๊ส/Meter/สถานะรถ) · ค่าในชีตเปลี่ยนไปแล้ว = ไม่เขียนทับ · จดประวัติ StatusLog"""
+    block = _status_block()
+    if block:
+        raise HTTPException(403, block)
+    if not p.by.strip():
+        raise HTTPException(400, "ใส่ชื่อผู้แก้ก่อน")
+    if not p.items or len(p.items) > 200:
+        raise HTTPException(400, "ข้อมูลไม่ครบ")
+    tab = READY_CAR_TAB
+    qt = "'" + tab.replace("'", "''") + "'"
+    try:
+        sh = _status_file()
+        grid = gspread.utils.fill_gaps(sh.values_get(qt).get("values", []))
+        _sheet_cache[f"{STATUS_SHEET_ID}:{tab}"] = (time(), grid)
+        cs = _ready_sheet(tab, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
+    except gspread.exceptions.APIError as e:
+        raise HTTPException(*_quota_msg(e))
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บข้อมูลรถไม่ได้ — {type(e).__name__}")
+    col = next((c for c in _car_info_cols(cs) if c[0] == _norm_ws(p.col)), None)
+    if not col:
+        raise HTTPException(404, f"ไม่พบคอลัมน์ “{p.col}” ในแท็บข้อมูลรถ")
+    rows = {}
     for r in cs["rows"]:
-        car = r["key"]
-        if not _CAR_RE.match(car) or _car_key(car) in seen:
+        rows.setdefault(r["key"], r)
+    val = p.value.strip()[:200]
+    data, logs, conflicts = [], [], []
+    now = _thai_now().strftime("%Y-%m-%d %H:%M:%S")
+    for it in p.items:
+        r = rows.get(it.car.strip())
+        if not r:
+            conflicts.append({"car": it.car, "why": "ไม่พบในแท็บข้อมูลรถ"})
             continue
-        seen.add(_car_key(car))
-        cars.append({"car": car, "spare": _car_key(car) in spare, "vals": [_cell(r["cells"], i) for _, i in cols]})
-    return {"cols": [c[0] for c in cols], "cars": cars}
+        cur = _cell(r["cells"], col[1])
+        if cur != it.old.strip():
+            conflicts.append({"car": it.car, "why": f"ในชีตเป็น “{cur or 'ว่าง'}” แล้ว"})
+            continue
+        if cur == val:
+            continue
+        a1 = gspread.utils.rowcol_to_a1(r["row"], col[1] + 1)
+        data.append({"range": qt + "!" + a1, "values": [[val]]})
+        logs.append([now, p.by.strip()[:40], tab, it.car.strip(), col[0], a1, cur, val])
+    if data:
+        try:
+            sh.values_batch_update({"valueInputOption": "RAW", "data": data})
+        except gspread.exceptions.APIError as e:
+            raise HTTPException(*_quota_msg(e))
+        except Exception as e:
+            raise HTTPException(502, f"เขียนไม่ได้ — {type(e).__name__}")
+        _drop_sheet_cache(STATUS_SHEET_ID, tab)
+        try:
+            sh.values_append(f"'{STATUS_LOG_TAB}'!A1", {"valueInputOption": "RAW"}, {"values": logs})
+        except Exception:
+            pass
+    return {"ok": True, "cells": len(data), "conflicts": conflicts}
 
 
 class DepotItem(BaseModel):
@@ -7978,6 +8059,8 @@ PLAN_HTML = """<!doctype html>
   .dpwrap .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
   .dpwrap td.dp{cursor:pointer}
   .dpwrap td.ci,.dpwrap th.ci{background:#f8fafc;color:#334155}
+  .dpwrap td.ci{cursor:pointer}
+  .dpwrap td.ci:hover{outline:2px solid #2563eb;outline-offset:-2px}
   .dpwrap td.dp:hover{outline:2px solid #2563eb;outline-offset:-2px}
   .dpwrap .nm label{cursor:pointer}
   .dpb{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit;font-size:13px}
@@ -8913,6 +8996,43 @@ async function loadCarInfo(){
   box.querySelector('#ciQ').addEventListener('input', draw);
   draw();
 }
+function ciEdit(ci, cars, k0){
+  if(!cars.length) return;
+  const old = document.getElementById('dpPop'); if(old) old.remove();
+  const one = cars.length === 1 && k0 >= 0, kk = k0 >= 0 ? k0 : 0, NL = String.fromCharCode(10);
+  const val = (c, k) => ((ci.cars.find(x => x.car === c) || {vals: []}).vals[k] || '');
+  const p = document.createElement('div'); p.id = 'dpPop';
+  p.innerHTML = '<div class="bx"><div class="hd"><span>🚛 แก้ข้อมูลรถ</span><button type="button" data-x="1">✕</button></div>' +
+    '<p><b>' + (cars.length > 1 ? cars.length + ' คัน: ' : '') + esc(cars.join(', ')) + '</b></p>' +
+    '<label>ช่อง <select id="ciK">' + ci.cols.map((c, k) => '<option value="' + k + '"' + (k === kk ? ' selected' : '') + (one && k !== kk ? ' disabled' : '') + '>' + esc(c) + '</option>').join('') + '</select></label>' +
+    '<label>ค่าใหม่ <span id="ciV"></span></label>' +
+    '<label>ชื่อผู้แก้ <input id="dpBy" value="' + esc(ahByName()) + '" placeholder="ต้องใส่"></label>' +
+    '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button type="button" class="dpb" data-x="1">ยกเลิก</button><button type="button" class="dpb pri" id="dpSave">💾 บันทึก</button></div></div>';
+  document.body.appendChild(p);
+  const fill = () => { const k = +p.querySelector('#ciK').value, cur = one ? val(cars[0], k) : '', o = (ci.opts || [])[k] || [];
+    p.querySelector('#ciV').innerHTML = o.length && o.length <= 6
+      ? '<select id="ciIn">' + (one ? '' : '<option value="">— เลือก —</option>') + o.map(x => '<option' + (x === cur ? ' selected' : '') + '>' + esc(x) + '</option>').join('') + '</select>'
+      : '<input id="ciIn" list="ciOpts" value="' + esc(cur) + '" placeholder="เลือกหรือพิมพ์"><datalist id="ciOpts">' + o.map(x => '<option value="' + esc(x) + '">').join('') + '</datalist>'; };
+  fill(); p.querySelector('#ciK').onchange = fill;
+  p.addEventListener('click', e => { if(e.target === p || e.target.closest('[data-x]')) p.remove(); });
+  p.querySelector('#dpSave').onclick = async () => {
+    const by = p.querySelector('#dpBy').value.trim();
+    if(!by){ p.querySelector('#dpBy').focus(); toast('ใส่ชื่อผู้แก้ก่อน', true); return; }
+    try{ localStorage.setItem('gb_plan_editor', by); }catch(e){}
+    const k = +p.querySelector('#ciK').value, v = p.querySelector('#ciIn').value.trim();
+    if(!one && !v){ toast('ใส่ค่าใหม่ก่อน', true); return; }
+    const b = p.querySelector('#dpSave'); b.disabled = true; b.textContent = '⏳ กำลังบันทึก…';
+    try{
+      const r = await fetch('/api/plan/car-info', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({col: ci.cols[k], value: v, by: by, items: cars.map(c => ({car: c, old: val(c, k)}))})});
+      const x = await r.json(); if(!r.ok) throw new Error(x.detail || r.status);
+      p.remove();
+      if(x.conflicts.length) alert('บันทึกแล้ว ' + x.cells + ' ช่อง · ไม่ได้เขียนทับ ' + x.conflicts.length + ' คัน:' + NL + x.conflicts.map(c => c.car + ' — ' + c.why).join(NL));
+      else toast('บันทึกแล้ว ' + x.cells + ' ช่อง');
+      DP_SEL.clear(); loadDepot();
+    }catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '💾 บันทึก'; }
+  };
+}
 const DP_SEL = new Set();
 function dpEdit(j, cars, dep){
   if(!cars.length) return;
@@ -8960,7 +9080,7 @@ async function loadDepot(){
   const ciP = fetch('/api/plan/car-info').then(r => r.ok ? r.json() : null).catch(() => null);   // ข้อมูลรถ (น้ำหนัก/สายแก๊ส/Meter/สถานะรถ) ใส่เป็นคอลัมน์หน้าคลัง
   let j; try{ const r = await fetch('/api/plan/depot-pass'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
   catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านสถานะเข้าคลังแก๊สไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
-  const ci = await ciP, CI = {}, CIK = ci ? ci.cols.map((c, k) => k).filter(k => ci.cols[k] !== 'ทะเบียนรถ') : [];
+  const ci = await ciP, CI = {}, CIK = ci ? ci.cols.map((c, k) => k) : [];
   if(ci) ci.cars.forEach(c => { CI[c.car] = c; });
   const ciTone = (n, v) => (n === 'Meter' && v === 'ไม่มี') || (n === 'สถานะรถ' && v && v !== 'ใช้งาน') ? ' style="color:#b91c1c;font-weight:700"' : '';
   const PAL = ['#3b82f6', '#22c55e', '#f97316', '#a855f7', '#dc2626', '#14b8a6', '#9ca3af'];
@@ -8989,22 +9109,25 @@ async function loadDepot(){
     const list = j.cars.filter(c => !qq || (c.car + ' ' + (CI[c.car] ? CI[c.car].vals.join(' ') : '')).toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
     box.querySelector('tbody').innerHTML = list.map(c => { const x = CI[c.car];
       return '<tr><td class="nm"><label><input type="checkbox" class="dpc" value="' + esc(c.car) + '"' + (DP_SEL.has(c.car) ? ' checked' : '') + '> ' + esc(c.car) + '</label>' + (x && x.spare ? ' <small class="mut">(สำรอง)</small>' : '') + '</td>' +
-        CIK.map(k => { const v = x ? x.vals[k] : ''; return '<td class="ci"' + ciTone(ci.cols[k], v) + '>' + esc(v || '–') + '</td>'; }).join('') +
+        CIK.map(k => { const v = x ? x.vals[k] : ''; return '<td class="ci" data-car="' + esc(c.car) + '" data-k="' + k + '"' + ciTone(ci.cols[k], v) + '>' + esc(v || '–') + '</td>'; }).join('') +
         j.depots.map(d => cell(c.items[d], c.car, d)).join('') + '</tr>'; }).join('');
     dpCount();
   };
-  const dpCount = () => { const b = box.querySelector('#dpBulk'); b.textContent = '✏️ แก้ที่ติ๊กไว้ (' + DP_SEL.size + ' คัน)'; b.disabled = !DP_SEL.size; };
+  const dpCount = () => { const b = box.querySelector('#dpBulk'); b.textContent = '⛽ แก้คลังที่ติ๊กไว้ (' + DP_SEL.size + ' คัน)'; b.disabled = !DP_SEL.size;
+    const c2 = box.querySelector('#ciBulk'); if(c2){ c2.textContent = '🚛 แก้ข้อมูลรถที่ติ๊กไว้ (' + DP_SEL.size + ' คัน)'; c2.disabled = !DP_SEL.size; } };
   box.innerHTML = '<div class="bx"><div class="hd"><span>🚛 ข้อมูลรถ · ⛽ สถานะเข้าคลังแก๊ส</span></div>' + al +
     (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
-    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ / น้ำหนัก / สายแก๊ส" autocomplete="off" value="' + esc(q) + '"> <button type="button" class="dpb" id="dpAll">☑ เลือกทุกคันที่เห็น</button> <button type="button" class="dpb" id="dpNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dpBulk"></button></div>' +
+    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ / น้ำหนัก / สายแก๊ส" autocomplete="off" value="' + esc(q) + '"> <button type="button" class="dpb" id="dpAll">☑ เลือกทุกคันที่เห็น</button> <button type="button" class="dpb" id="dpNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dpBulk"></button>' + (ci ? ' <button type="button" class="dpb pri" id="ciBulk"></button>' : '') + '</div>' +
     '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + CIK.map(k => '<th class="ci">' + esc(ci.cols[k]) + '</th>').join('') + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
-    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · คอลัมน์น้ำหนัก–สถานะรถ อ่านอย่างเดียว แก้ที่ชีต · ตัวแดง = ไม่มี Meter / ไม่ใช่ “ใช้งาน” · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
+    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · กดช่องข้อมูลรถ (ทะเบียน–สถานะรถ) เพื่อแก้ได้เหมือนกัน · ตัวแดง = ไม่มี Meter / ไม่ใช่ “ใช้งาน” · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
   box.querySelector('#dpQ').addEventListener('input', draw);
   box.querySelector('#dpAll').onclick = () => { box.querySelectorAll('.dpc').forEach(x => DP_SEL.add(x.value)); draw(); };
   box.querySelector('#dpNone').onclick = () => { DP_SEL.clear(); draw(); };
   box.querySelector('#dpBulk').onclick = () => dpEdit(j, [...DP_SEL], '');
   box.querySelector('tbody').addEventListener('change', e => { const x = e.target.closest('.dpc'); if(!x) return; x.checked ? DP_SEL.add(x.value) : DP_SEL.delete(x.value); dpCount(); });
-  box.querySelector('tbody').addEventListener('click', e => { const t = e.target.closest('td.dp'); if(t) dpEdit(j, [t.dataset.car], t.dataset.dep); });
+  box.querySelector('tbody').addEventListener('click', e => { const t = e.target.closest('td.dp'); if(t) dpEdit(j, [t.dataset.car], t.dataset.dep);
+    const u = e.target.closest('td.ci'); if(u && ci) ciEdit(ci, [u.dataset.car], +u.dataset.k); });
+  const cb = box.querySelector('#ciBulk'); if(cb) cb.onclick = () => ciEdit(ci, [...DP_SEL], -1);
   draw();
 }
 function updateCarBar(){
