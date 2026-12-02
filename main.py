@@ -442,6 +442,64 @@ _MENU_EXTRA = """  <style>
 """
 
 
+_SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-bottom:4px">
+    <input id="gsQ" type="search" placeholder="🔍 ค้นรถ / ทะเบียน / พขร." autocomplete="off"
+      style="width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:inherit;font-size:13px">
+  </div>
+  <style>
+  #gsP{position:fixed;left:156px;top:12px;width:440px;max-width:calc(100vw - 24px);max-height:85vh;overflow:auto;background:var(--card,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);
+    border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.25);z-index:90;font-size:13px}
+  #gsP .gh{padding:10px 14px;font-weight:800;border-bottom:1px solid var(--line,#e5e7eb);display:flex;justify-content:space-between;position:sticky;top:0;background:inherit}
+  #gsP .gh button{border:0;background:none;cursor:pointer;font-size:15px;color:inherit}
+  #gsP .gs{padding:4px 14px 2px;font-weight:800;color:#6b7280;font-size:12px}
+  #gsP a.gi{display:block;padding:8px 14px;border-top:1px solid var(--line,#e5e7eb);color:inherit;text-decoration:none}
+  #gsP a.gi:hover{background:rgba(37,99,235,.08)}
+  #gsP .gt{font-size:15px;font-weight:800}
+  #gsP .gm{color:#6b7280}
+  #gsP .chip{display:inline-block;margin:2px 3px 0 0;padding:0 6px;border-radius:6px;font-size:11.5px;border:1px solid #d1d5db}
+  #gsP .chip.ok{background:#dbeafe;border-color:#93c5fd;color:#1e40af}
+  #gsP .chip.soon{background:#ffedd5;border-color:#fdba74;color:#9a3412}
+  #gsP .chip.expired,#gsP .chip.bad{background:#fee2e2;border-color:#fca5a5;color:#991b1b}
+  @media (max-width:820px){ #gsW{width:100%} #gsP{left:12px;top:auto;bottom:12px} }
+  html.sidex #gsP{left:40px}
+  </style>
+  <script>
+  (function(){
+    var inp = document.getElementById('gsQ'), T = 0, seq = 0;
+    function e(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+    function fd(s){ return s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : ''; }
+    function panel(){ var p = document.getElementById('gsP'); if(!p){ p = document.createElement('div'); p.id = 'gsP'; document.body.appendChild(p);
+      p.addEventListener('click', function(ev){ if(ev.target.closest('[data-gx]')){ p.remove(); inp.value = ''; } }); } return p; }
+    function show(j){
+      var p = panel(), q = encodeURIComponent(inp.value.trim());
+      var h = '<div class="gh"><span>🔍 ผลค้นหา “' + e(inp.value.trim()) + '”</span><button type="button" data-gx="1" title="ปิด">✕</button></div>';
+      if(j.cars.length) h += '<div class="gs">🚛 รถ ' + j.cars.length + ' คัน</div>' + j.cars.map(function(c){
+        var I = c.info || {};
+        return '<a class="gi" href="/plan/cars?q=' + encodeURIComponent(c.car) + '"><div class="gt">' + e(c.car) + (c.spare ? ' <small class="gm">(สำรอง)</small>' : '') + ' <small class="gm">' + e(I['ทะเบียนรถ'] || '') + '</small></div>' +
+          '<div class="gm">' + [I['น้ำหนัก'], I['ขนาดสายแก๊ส'], I['Meter'] ? 'Meter ' + I['Meter'] : '', I['สถานะรถ']].filter(Boolean).map(e).join(' · ') + '</div>' +
+          (c.drivers.length ? '<div>👤 ' + c.drivers.map(e).join(', ') + '</div>' : '') +
+          '<div>' + c.depots.map(function(d){ var cl = d[3] || (d[1] ? 'ok' : ''); return d[1] || d[3] ? '<span class="chip ' + cl + '">' + e(d[0]) + (d[2] ? ' ' + fd(d[2]) : '') + '</span>' : ''; }).join('') + '</div></a>';
+      }).join('');
+      if(j.people.length) h += '<div class="gs">👤 พขร. ' + j.people.length + ' คน</div>' + j.people.map(function(x){
+        return '<a class="gi" href="/plan/people?q=' + encodeURIComponent(x.name) + '"><div class="gt">' + e(x.name) + ' <small class="gm">' + e(x.car || '') + '</small></div>' +
+          (x.bad.length ? '<div>' + x.bad.map(function(b){ return '<span class="chip ' + b[2] + '">' + e(b[0]) + ': ' + e(b[1]) + '</span>'; }).join('') + '</div>' : '<div class="gm">✅ บัตร/ใบอนุญาตปกติ</div>') + '</a>';
+      }).join('');
+      if(!j.cars.length && !j.people.length) h += '<p style="padding:12px 14px" class="gm">ไม่พบ</p>';
+      p.innerHTML = h;
+    }
+    function go(){
+      var v = inp.value.trim(), my = ++seq;
+      if(v.length < 2){ var p = document.getElementById('gsP'); if(p) p.remove(); return; }
+      panel().innerHTML = '<p style="padding:12px 14px">⏳ กำลังค้น…</p>';
+      fetch('/api/plan/search?q=' + encodeURIComponent(v)).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){ if(j && my === seq) show(j); }).catch(function(){});
+    }
+    inp.addEventListener('input', function(){ clearTimeout(T); T = setTimeout(go, 350); });
+    inp.addEventListener('keydown', function(ev){ if(ev.key === 'Escape'){ inp.value = ''; go(); } });
+  })();
+  </script>
+"""
+
+
 _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเตือนใกล้หมดอายุ">🔔 แจ้งเตือน <b id="notiN" hidden></b></a>
   <style>
   #notiN{background:#dc2626;color:#fff;border-radius:10px;padding:0 7px;font-size:11.5px;margin-left:4px}
@@ -567,6 +625,8 @@ def _nav(html: str, request: Request) -> str:
                  + "".join(link(u, t, "menu sub") for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
     menu += _MENU_EXTRA
+    if "plan" in perms:
+        menu += _SEARCH_HTML
     if "plan" in perms and here in ("/plan/people", "/plan/cars"):   # แจ้งเตือน: บัตร พขร. (คนพร้อมรับงาน) / ใบผ่านคลังของรถ (รถพร้อมใช้)
         menu += _NOTI_HTML
     side = ('<aside class="side">\n' + menu +
@@ -4570,6 +4630,47 @@ def _car_info_cols(cs: dict) -> list:
         if i is not None and i not in [c[1] for c in cols]:
             cols.append((head[i], i))
     return cols
+
+
+@app.get("/api/plan/search", include_in_schema=False)
+def plan_search(q: str = ""):
+    """ค้นทั้งระบบ: เบอร์รถ / ทะเบียน / ชื่อ พขร. → ข้อมูลรถ + ใบผ่านคลัง + คนขับประจำ + บัตร พขร. (อ่านอย่างเดียว)"""
+    qq = _norm_ws(q).lower()
+    if len(qq) < 2:
+        return {"cars": [], "people": []}
+    qk = re.sub(r"[^0-9a-zก-๙]", "", qq)
+    hit = lambda *xs: any(qq in _norm_ws(x).lower() or (qk and qk in re.sub(r"[^0-9a-zก-๙]", "", _norm_ws(x).lower())) for x in xs if x)
+    def safe(f, d):
+        try:
+            return f()
+        except Exception:
+            return d
+    pc = (safe(_plan_cars, {}) or {}).get("cars", {}) or {}
+    ci = safe(car_info, {"cols": [], "cars": []})
+    dp = safe(depot_pass, {"cars": []})
+    dd = safe(driver_docs, {"cols": [], "people": []})
+    dep = {c["car"]: c["items"] for c in dp.get("cars", [])}
+    info = {c["car"]: c for c in ci.get("cars", [])}
+    people = {pp["name"]: pp for pp in dd.get("people", [])}
+    def doc_bad(pp):
+        return [[c["name"], v[0], v[1]] for c, v in zip(dd["cols"], pp["vals"]) if v[1]]
+    cars, names = [], set()
+    allcars = sorted(set(info) | set(pc), key=lambda c: (_car_key(c)))
+    for car in allcars:
+        x, y = info.get(car), pc.get(car) or {}
+        vals = dict(zip(ci["cols"], x["vals"])) if x else {}
+        drivers = [d for d in (y.get("d1"), y.get("d2")) if d and d != "-"]
+        if not hit(car, vals.get("ทะเบียนรถ", ""), y.get("plate", ""), *drivers):
+            continue
+        items = dep.get(car, {})
+        cars.append({"car": car, "info": vals, "spare": bool(x and x["spare"]), "drivers": drivers,
+                     "depots": [[d, it["ok"], it["exp"], it["level"]] for d, it in items.items()]})
+        names.update(drivers)
+    out_people = []
+    for nm, pp in people.items():
+        if hit(nm, pp.get("car", "")) or nm in names:
+            out_people.append({"name": nm, "car": pp.get("car", ""), "bad": doc_bad(pp)})
+    return {"cars": cars[:20], "people": out_people[:20], "q": q}
 
 
 class CarInfoItem(BaseModel):
@@ -8917,6 +9018,7 @@ async function loadDocs(){
     '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคน · ติ๊กหลายคนแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลพขร.” ทันที (ประวัติอยู่ในแท็บ StatusLog) · เฉพาะสถานะพนักงาน · แดง = หมดอายุ / ไม่มี / ยังเข้าไม่ได้ · ส้ม = ใกล้หมด (ภายใน ' + j.warn_days + ' วัน)</p></div>';
   box.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { G = +b.dataset.g; draw(); });
   box.querySelector('#dcQ').addEventListener('input', draw);
+  if(!loadDocs.n){ loadDocs.n = 1; const q0 = new URLSearchParams(location.search).get('q'); if(q0){ box.querySelector('#dcQ').value = q0; setTimeout(() => box.scrollIntoView({behavior: 'smooth'}), 300); } }
   box.querySelector('#dcBad').addEventListener('change', draw);
   box.querySelector('#dcAll').onclick = () => { box.querySelectorAll('.dcc').forEach(x => DC_SEL.add(x.value)); draw(); };
   box.querySelector('#dcNone').onclick = () => { DC_SEL.clear(); draw(); };
@@ -9089,7 +9191,8 @@ async function loadDepot(){
     const ks = Object.keys(c).sort((a, b) => c[b] - c[a]), t = ci.cars.length || 1;
     return '<div class="dr"><span class="dl" style="width:110px">' + esc(name) + '</span><span class="db">' + ks.map((v, i) =>
       '<i style="width:' + (c[v] / t * 100) + '%;background:' + (v === 'ว่าง' ? '#d1d5db;color:#374151' : PAL[i % PAL.length]) + '" data-tip="' + esc(name + ' · ' + v + ' ' + c[v] + ' คัน') + '">' + esc(v) + ' ' + c[v] + '</i>').join('') + '</span></div>'; };
-  const q = (document.getElementById('dpQ') || {}).value || '';
+  const q = (document.getElementById('dpQ') || {}).value || (loadDepot.n ? '' : new URLSearchParams(location.search).get('q') || '');
+  loadDepot.n = 1;
   const fd = s => s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : '';
   const CC = [['ok', 'ผ่าน', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['expired', 'หมดอายุแล้ว', '#dc2626'], ['no', 'ไม่ผ่าน', '#9ca3af']];
   const cnt = j.depots.map(d => { const c = {ok: 0, soon: 0, expired: 0, no: 0};
@@ -9121,6 +9224,7 @@ async function loadDepot(){
     '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + CIK.map(k => '<th class="ci">' + esc(ci.cols[k]) + '</th>').join('') + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
     '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · กดช่องข้อมูลรถ (ทะเบียน–สถานะรถ) เพื่อแก้ได้เหมือนกัน · ตัวแดง = ไม่มี Meter / ไม่ใช่ “ใช้งาน” · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
   box.querySelector('#dpQ').addEventListener('input', draw);
+  if(q && new URLSearchParams(location.search).get('q') === q) setTimeout(() => box.scrollIntoView({behavior: 'smooth'}), 300);
   box.querySelector('#dpAll').onclick = () => { box.querySelectorAll('.dpc').forEach(x => DP_SEL.add(x.value)); draw(); };
   box.querySelector('#dpNone').onclick = () => { DP_SEL.clear(); draw(); };
   box.querySelector('#dpBulk').onclick = () => dpEdit(j, [...DP_SEL], '');
