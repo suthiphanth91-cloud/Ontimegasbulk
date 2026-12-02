@@ -442,9 +442,9 @@ _MENU_EXTRA = """  <style>
 """
 
 
-_SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-bottom:4px">
-    <input id="gsQ" type="search" placeholder="🔍 ค้นรถ / ทะเบียน / พขร." autocomplete="off"
-      style="width:100%;box-sizing:border-box;padding:7px 9px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:inherit;font-size:13px">
+_SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-bottom:4px;width:100%;min-width:0;box-sizing:border-box">
+    <input id="gsQ" type="search" placeholder="🔍 ค้นหา" title="ค้นรถ / ทะเบียน / ชื่อ พขร." autocomplete="off"
+      style="display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;margin:0;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--plane,#f3f4f6);color:var(--ink);font:inherit;font-size:13px;font-weight:700">
   </div>
   <style>
   #gsP{position:fixed;left:156px;top:12px;width:440px;max-width:calc(100vw - 24px);max-height:85vh;overflow:auto;background:var(--card,#fff);color:var(--ink,#111);border:1px solid var(--line,#e5e7eb);
