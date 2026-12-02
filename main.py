@@ -4229,6 +4229,66 @@ def _depot_cols(cs: dict) -> list:
     return out
 
 
+DRV_DOC_START = os.environ.get("DRV_DOC_START", "สถานะใบอนุญาต")   # หัวกลุ่มแรกในแท็บข้อมูลพขร. ที่เริ่มดึงมาแสดง
+_DOC_BAD = ("หมดอายุ", "ไม่มี", "ยังเข้าไม่ได้", "ไม่ผ่าน", "ยังไม่")
+
+
+@app.get("/api/plan/driver-docs", include_in_schema=False)
+def driver_docs():
+    """แท็บข้อมูลพขร.: ทุกคอลัมน์ตั้งแต่กลุ่ม “สถานะใบอนุญาต” ไปจนก่อนคอลัมน์วันที่รายวัน — จัดตามหัวกลุ่ม · อ่านอย่างเดียว"""
+    tab = READY_DRIVER_TAB
+    try:
+        grid = _fetch_sheet(STATUS_SHEET_ID, tab)
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บ “{tab}” ไม่ได้ — {type(e).__name__}")
+    h, ix, days = _ready_grid(grid, ["ชื่อ-สกุล"])
+    if h is None:
+        raise HTTPException(502, f"แท็บ “{tab}” ไม่พบหัวตาราง ชื่อ-สกุล")
+    norm = lambda v: re.sub(r"\s+", " ", str(v or "")).strip()
+    g = next((r for r in reversed(grid[max(0, h - 4):h]) if any(norm(c) == DRV_DOC_START for c in r)), None)
+    if g is None:
+        raise HTTPException(502, f"แท็บ “{tab}” ไม่พบหัวกลุ่ม “{DRV_DOC_START}”")
+    start = next(i for i, c in enumerate(g) if norm(c) == DRV_DOC_START)
+    stop = min(days.values()) if days else len(grid[h])
+    stop = min([stop] + [i for i in range(start + 1, len(g)) if _ready_month(_cell(g, i))]
+               + [i for i in range(start, len(grid[h])) if re.match(r"^[0-9]{1,2}$", norm(_cell(grid[h], i)))])
+    cols, grp = [], ""
+    for i in range(start, stop):
+        grp = norm(_cell(g, i)) or grp
+        name = norm(_cell(grid[h], i))
+        if name:
+            cols.append({"i": i, "group": grp, "name": name})
+    st_col = next((i for i, c in enumerate(grid[h]) if norm(c) == "สถานะ"), None)
+    car_col = next((i for i, c in enumerate(grid[h]) if norm(c) == "ประจำรถ"), None)
+    today = _today_thai()
+    soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DEPOT_WARN_DAYS)).strftime("%Y-%m-%d")
+    people, seen = [], set()
+    for r in grid[max(h + 1, READY_DRIVER_FIRST_ROW - 1):]:
+        nm = norm(_cell(r, ix["ชื่อ-สกุล"]))
+        if not nm or nm in seen:
+            continue
+        if st_col is not None and READY_DRIVER_STATUS and norm(_cell(r, st_col)) != READY_DRIVER_STATUS:
+            continue
+        seen.add(nm)
+        vals = []
+        for c in cols:
+            v = norm(_cell(r, c["i"]))
+            d = _depot_date(v)
+            lv = ""
+            if d:
+                if "หมดอายุ" in c["name"]:            # วันที่อื่น (ทำแบบทดสอบ / อบรม) ไม่ใช่วันหมดอายุ — ไม่เตือน
+                    lv = "bad" if d < today else "soon" if d <= soon else ""
+            elif v.startswith("ใกล้"):
+                lv = "soon"
+            elif any(v.startswith(b) for b in _DOC_BAD):
+                lv = "bad"
+            vals.append([v, lv])
+        people.append({"name": nm, "car": norm(_cell(r, car_col)) if car_col is not None else "", "vals": vals})
+    people.sort(key=lambda x: x["name"])
+    return {"cols": [{"group": c["group"], "name": c["name"]} for c in cols], "people": people,
+            "today": today, "warn_days": DEPOT_WARN_DAYS}
+
+
 class DepotItem(BaseModel):
     car: str
     old_status: str = ""
@@ -8459,8 +8519,39 @@ const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพ
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); });
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
 }, 0);
+async function loadDocs(){
+  let box = document.getElementById('depotBox');
+  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; document.body.appendChild(box); }
+  box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดข้อมูลพขร.…</p></div>';
+  let j; try{ const r = await fetch('/api/plan/driver-docs'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
+  catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านข้อมูลพขร. ไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
+  const groups = [...new Set(j.cols.map(c => c.group))];
+  const bad = gi => j.people.reduce((n, p) => n + j.cols.filter((c, k) => c.group === groups[gi] && p.vals[k][1]).length, 0);
+  let G = 0;
+  const draw = () => {
+    const qq = (box.querySelector('#dcQ').value || '').toLowerCase(), only = box.querySelector('#dcBad').checked;
+    const ks = j.cols.map((c, k) => k).filter(k => j.cols[k].group === groups[G]);
+    box.querySelector('thead').innerHTML = '<tr><th class="nm">ชื่อ-สกุล</th><th>ประจำรถ</th>' + ks.map(k => '<th>' + esc(j.cols[k].name) + '</th>').join('') + '</tr>';
+    const list = j.people.filter(p => (!qq || (p.name + ' ' + p.car).toLowerCase().indexOf(qq) >= 0) && (!only || ks.some(k => p.vals[k][1])));
+    box.querySelector('tbody').innerHTML = list.map(p => '<tr><td class="nm">' + esc(p.name) + '</td><td>' + esc(p.car) + '</td>' +
+      ks.map(k => { const v = p.vals[k]; return '<td class="dp' + (v[1] === 'bad' ? ' expired' : v[1] === 'soon' ? ' soon' : '') + '">' + esc(v[0] || '–') + '</td>'; }).join('') + '</tr>').join('') ||
+      '<tr><td colspan="' + (ks.length + 2) + '" class="mut">ไม่มีรายการ</td></tr>';
+    box.querySelectorAll('[data-g]').forEach(b => b.classList.toggle('pri', +b.dataset.g === G));
+  };
+  box.innerHTML = '<div class="bx"><div class="hd"><span>🪪 ข้อมูลพขร.</span></div>' +
+    '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + groups.map((g, i) => { const n = bad(i);
+      return '<button type="button" class="dpb" data-g="' + i + '">' + esc(g) + (n ? ' <b style="color:#dc2626">⚠ ' + n + '</b>' : '') + '</button>'; }).join('') + '</div>' +
+    '<div class="tl"><input id="dcQ" type="search" placeholder="🔍 ค้นชื่อ / เบอร์รถ" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:200px"> ' +
+    '<label style="font-size:13px"><input type="checkbox" id="dcBad"> เฉพาะคนที่มีรายการต้องดู</label></div>' +
+    '<div class="tw"><table><thead></thead><tbody></tbody></table></div>' +
+    '<p class="tipd">ข้อมูลจากแท็บ “ข้อมูลพขร.” (เฉพาะสถานะพนักงาน · อ่านอย่างเดียว แก้ที่ชีต) · แดง = หมดอายุ / ไม่มี / ยังเข้าไม่ได้ · ส้ม = ใกล้หมด (ภายใน ' + j.warn_days + ' วัน)</p></div>';
+  box.querySelectorAll('[data-g]').forEach(b => b.onclick = () => { G = +b.dataset.g; draw(); });
+  box.querySelector('#dcQ').addEventListener('input', draw);
+  box.querySelector('#dcBad').addEventListener('change', draw);
+  draw();
+}
 const DP_SEL = new Set();
 function dpEdit(j, cars, dep){
   if(!cars.length) return;
