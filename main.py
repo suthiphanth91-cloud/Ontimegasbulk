@@ -462,6 +462,15 @@ _SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-botto
   #gsP .chip.expired,#gsP .chip.bad{background:#fee2e2;border-color:#fca5a5;color:#991b1b}
   @media (max-width:820px){ #gsW{width:100%} #gsP{left:12px;top:auto;bottom:12px} }
   html.sidex #gsP{left:40px}
+  #gsP .ga{margin:8px 12px;padding:10px 12px;border:1px solid #c7d2fe;background:#eef2ff;border-radius:12px}
+  #gsP .gat{font-weight:800;font-size:15px;margin-bottom:4px;color:#3730a3}
+  #gsP .gst{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-top:1px dashed #c7d2fe}
+  #gsP .gst b{text-align:right}
+  #gsP .gst.bad b{color:#b91c1c}
+  #gsP .gst.soon b{color:#c2410c}
+  #gsP div.gi{padding:8px 14px;border-top:1px solid var(--line,#e5e7eb)}
+  #gsP .gq{margin:3px 4px 3px 0;padding:5px 10px;border:1px solid #c7d2fe;background:#eef2ff;color:#3730a3;border-radius:999px;cursor:pointer;font:inherit;font-size:12.5px;font-weight:700}
+  #gsP .gq:hover{background:#e0e7ff}
   </style>
   <script>
   (function(){
@@ -469,10 +478,12 @@ _SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-botto
     function e(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
     function fd(s){ return s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : ''; }
     function panel(){ var p = document.getElementById('gsP'); if(!p){ p = document.createElement('div'); p.id = 'gsP'; document.body.appendChild(p);
-      p.addEventListener('click', function(ev){ if(ev.target.closest('[data-gx]')){ p.remove(); inp.value = ''; } }); } return p; }
+      p.addEventListener('click', function(ev){ if(ev.target.closest('[data-gx]')){ p.remove(); inp.value = ''; return; }
+        var b = ev.target.closest('[data-q]'); if(b){ inp.value = b.dataset.q; go(); } }); } return p; }
     function show(j){
       var p = panel(), q = encodeURIComponent(inp.value.trim());
-      var h = '<div class="gh"><span>🔍 ผลค้นหา “' + e(inp.value.trim()) + '”</span><button type="button" data-gx="1" title="ปิด">✕</button></div>';
+      var h = '<div class="gh"><span>🔍 “' + e(inp.value.trim()) + '”</span><button type="button" data-gx="1" title="ปิด">✕</button></div>';
+      if(j.answer) h += ansHtml(j.answer);
       if(j.cars.length) h += '<div class="gs">🚛 รถ ' + j.cars.length + ' คัน</div>' + j.cars.map(function(c){
         var I = c.info || {};
         return '<a class="gi" href="/plan/cars?q=' + encodeURIComponent(c.car) + '"><div class="gt">' + e(c.car) + (c.spare ? ' <small class="gm">(สำรอง)</small>' : '') + ' <small class="gm">' + e(I['ทะเบียนรถ'] || '') + '</small></div>' +
@@ -484,16 +495,33 @@ _SEARCH_HTML = """  <div id="gsW" style="order:-1;position:relative;margin-botto
         return '<a class="gi" href="/plan/people?q=' + encodeURIComponent(x.name) + '"><div class="gt">' + e(x.name) + ' <small class="gm">' + e(x.car || '') + '</small></div>' +
           (x.bad.length ? '<div>' + x.bad.map(function(b){ return '<span class="chip ' + b[2] + '">' + e(b[0]) + ': ' + e(b[1]) + '</span>'; }).join('') + '</div>' : '<div class="gm">✅ บัตร/ใบอนุญาตปกติ</div>') + '</a>';
       }).join('');
-      if(!j.cars.length && !j.people.length) h += '<p style="padding:12px 14px" class="gm">ไม่พบ</p>';
+      if(!j.cars.length && !j.people.length && !j.answer) h += '<p style="padding:12px 14px" class="gm">ไม่พบ · ลองถามเช่น “สรุปรถ”, “บัตรใครหมดอายุ”, “รถไม่มี Meter”</p>';
       p.innerHTML = h;
+    }
+    function ansHtml(a){
+      return '<div class="ga"><div class="gat">' + e(a.title) + '</div>' +
+        (a.stats || []).map(function(s){ return '<div class="gst' + (s[2] ? ' ' + s[2] : '') + '"><span>' + e(s[0]) + '</span><b>' + e(s[1]) + '</b></div>'; }).join('') + '</div>' +
+        (a.items || []).slice(0, 60).map(function(x){
+          return (x.href ? '<a class="gi" href="' + e(x.href) + '">' : '<div class="gi">') + '<div class="gt"' + (x.lv === 'bad' ? ' style="color:#b91c1c"' : x.lv === 'soon' ? ' style="color:#c2410c"' : '') + '>' + e(x.t) + '</div>' +
+            (x.sub ? '<div class="gm">' + e(x.sub) + '</div>' : '') + (x.href ? '</a>' : '</div>');
+        }).join('') + ((a.items || []).length > 60 ? '<p class="gm" style="padding:6px 14px">…และอีก ' + (a.items.length - 60) + ' รายการ</p>' : '');
+    }
+    var QS = ['PTL.410 ใครขับ', 'บัตรใครหมดอายุบ้าง', 'รถคันไหนไม่มี Meter', 'รถเข้า IRPC ได้กี่คัน', 'ใบขับขี่ใกล้หมดเดือนนี้', 'รถ 10 ตัน สาย 12 เมตร', 'สรุปรถ', 'สรุป พขร.'];
+    function quick(){
+      var p = panel();
+      p.innerHTML = '<div class="gh"><span>💬 ถามได้เป็นภาษาพูด</span><button type="button" data-gx="1" title="ปิด">✕</button></div>' +
+        '<p class="gm" style="padding:8px 14px 0">พิมพ์เบอร์รถ / ทะเบียน / ชื่อ พขร. หรือถาม เช่น</p><div style="padding:6px 14px 12px">' +
+        QS.map(function(q){ return '<button type="button" class="gq" data-q="' + e(q) + '">' + e(q) + '</button>'; }).join('') + '</div>';
     }
     function go(){
       var v = inp.value.trim(), my = ++seq;
-      if(v.length < 2){ var p = document.getElementById('gsP'); if(p) p.remove(); return; }
+      if(v.length < 2){ if(document.activeElement === inp) quick(); else { var p = document.getElementById('gsP'); if(p) p.remove(); } return; }
       panel().innerHTML = '<p style="padding:12px 14px">⏳ กำลังค้น…</p>';
       fetch('/api/plan/search?q=' + encodeURIComponent(v)).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){ if(j && my === seq) show(j); }).catch(function(){});
     }
     inp.addEventListener('input', function(){ clearTimeout(T); T = setTimeout(go, 350); });
+    inp.addEventListener('focus', function(){ if(inp.value.trim().length < 2) quick(); });
+    inp.placeholder = '🔍 ค้นหา / ถาม';
     inp.addEventListener('keydown', function(ev){ if(ev.key === 'Escape'){ inp.value = ''; go(); } });
   })();
   </script>
@@ -4670,7 +4698,124 @@ def plan_search(q: str = ""):
     for nm, pp in people.items():
         if hit(nm, pp.get("car", "")) or nm in names:
             out_people.append({"name": nm, "car": pp.get("car", ""), "bad": doc_bad(pp)})
-    return {"cars": cars[:20], "people": out_people[:20], "q": q}
+    ans = None
+    try:
+        ans = _ask(qq, pc, ci, dp, dd)
+    except Exception:
+        ans = None
+    if ans:                                       # เป็นคำถาม/สรุป → ไม่ต้องโชว์ผลค้นตัวอักษรที่บังเอิญตรง
+        cars, out_people = [c for c in cars if c["car"].lower() in qq or qk == re.sub(r"[^0-9a-z]", "", c["car"].lower())], []
+    return {"cars": cars[:20], "people": out_people[:20], "q": q, "answer": ans}
+
+
+def _ask(qq: str, pc: dict, ci: dict, dp: dict, dd: dict):
+    """คำถามภาษาพูด → {title, stats:[[ชื่อ, ค่า, ระดับ]], items:[{t, sub, href, lv}]} · ไม่เข้าใจ = None"""
+    has = lambda *ws: any(w in qq for w in ws)
+    info = {c["car"]: dict(zip(ci["cols"], c["vals"])) for c in ci.get("cars", [])}
+    spare = {c["car"] for c in ci.get("cars", []) if c.get("spare")}
+    dep = {c["car"]: c["items"] for c in dp.get("cars", [])}
+    depots = dp.get("depots", [])
+    carlink = lambda c: "/plan/cars?q=" + c
+    pplink = lambda n: "/plan/people?q=" + n
+    def car_item(c, extra=""):
+        I = info.get(c, {})
+        return {"t": c + (" (สำรอง)" if c in spare else ""), "sub": " · ".join(x for x in [I.get("ทะเบียนรถ", ""), I.get("น้ำหนัก", ""), I.get("ขนาดสายแก๊ส", ""), extra] if x), "href": carlink(c)}
+    def count(vals):
+        out = {}
+        for v in vals:
+            out[v or "ว่าง"] = out.get(v or "ว่าง", 0) + 1
+        return sorted(out.items(), key=lambda x: -x[1])
+    # 1) สรุป
+    if has("สรุป", "ภาพรวม", "ทั้งหมดกี่", "รวมกี่"):
+        want_p, want_c = has("พขร", "คนขับ", "คน", "บัตร", "ใบขับขี่"), has("รถ", "คลัง", "meter", "มิเตอร์")
+        if not want_p and not want_c:
+            want_p = want_c = True
+        stats, items = [], []
+        if want_c and info:
+            cars = list(info)
+            stats.append(["🚛 รถทั้งหมด", f"{len(cars)} คัน", ""])
+            for k in ("สถานะรถ", "น้ำหนัก", "Meter", "ขนาดสายแก๊ส"):
+                if any(k in I for I in info.values()):
+                    stats.append([k, " · ".join(f"{v} {n}" for v, n in count(I.get(k, "") for I in info.values())), ""])
+            for d in depots:
+                ok = sum(1 for c in dep.values() if d in c and c[d]["ok"] and c[d]["level"] != "expired")
+                ex = sum(1 for c in dep.values() if d in c and c[d]["level"] == "expired")
+                so = sum(1 for c in dep.values() if d in c and c[d]["level"] == "soon")
+                stats.append([f"⛽ {d}", f"เข้าได้ {ok} คัน" + (f" · หมดอายุ {ex}" if ex else "") + (f" · ใกล้หมด {so}" if so else ""), "bad" if ex else "soon" if so else ""])
+        if want_p and dd.get("people"):
+            pe = dd["people"]
+            badp = [x for x in pe if any(v[1] == "bad" for v in x["vals"])]
+            soonp = [x for x in pe if any(v[1] == "soon" for v in x["vals"]) and x not in badp]
+            stats.append(["👤 พขร. ทั้งหมด", f"{len(pe)} คน", ""])
+            stats.append(["มีรายการหมดอายุ / ไม่มี / ยังไม่ได้", f"{len(badp)} คน", "bad" if badp else ""])
+            stats.append(["ใกล้หมดอายุ", f"{len(soonp)} คน", "soon" if soonp else ""])
+            for k, c in enumerate(dd["cols"]):
+                nb = sum(1 for x in pe if x["vals"][k][1] == "bad")
+                if nb:
+                    stats.append([c["name"], f"มีปัญหา {nb} คน", "bad"])
+        return {"title": "📊 สรุป" + ("รถ" if want_c and not want_p else " พขร." if want_p and not want_c else "รถ + พขร."), "stats": stats, "items": items} if stats else None
+    # 2) ใครขับ / คนขับประจำ
+    m = re.search(r"(ptl|no)[ .]*(\d{3})", qq)
+    if m and has("ใครขับ", "คนขับ", "พขร", "ขับ"):
+        key = _car_key(m.group(1) + "." + m.group(2))
+        car = next((c for c in set(info) | set(pc) if _car_key(c) == key), None)
+        if car:
+            y = pc.get(car) or {}
+            ds = [d for d in (y.get("d1"), y.get("d2")) if d and d != "-"]
+            return {"title": f"👤 คนขับประจำ {car}", "stats": [["จำนวน", f"{len(ds)} คน", ""]],
+                    "items": [{"t": d, "sub": "", "href": pplink(d)} for d in ds] or [{"t": "ยังไม่มีคนขับประจำ", "sub": "", "href": carlink(car)}]}
+    # 3) หมดอายุ / ใกล้หมด
+    if has("หมด", "expire"):
+        lv = "soon" if has("ใกล้", "จะหมด", "เร็วๆ", "เดือนนี้", "อาทิตย์") else "bad"
+        car_side = has("คลัง", "ใบผ่าน", "รถ") and not has("พขร", "บัตร", "ใบขับขี่", "คนขับ", "ใคร")
+        items = []
+        if car_side:
+            want = "soon" if lv == "soon" else "expired"
+            for c, its in sorted(dep.items(), key=lambda x: _car_key(x[0])):
+                for d, it in its.items():
+                    if it["level"] == want:
+                        items.append({"t": c, "sub": f"⛽ {d} · {it['exp_raw']}", "href": carlink(c), "lv": "soon" if want == "soon" else "bad"})
+            ttl = "⛽ ใบผ่านคลัง" + ("ใกล้หมดอายุ" if lv == "soon" else "หมดอายุแล้ว")
+        else:
+            kind = next((k for w, k in (("ใบขับขี่", "ใบขับขี่"), ("adr", "ADR"), ("กรม", "กรมธุรกิจ"), ("พลังงาน", "กรมธุรกิจ")) if w in qq), "")
+            for x in dd.get("people", []):
+                for c, v in zip(dd["cols"], x["vals"]):
+                    if "หมดอายุ" in c["name"] and kind in c["name"] and v[1] == lv and _depot_date(v[0]):
+                        items.append({"t": x["name"], "sub": f"{c['name'].replace('วันหมดอายุ', '').strip()} · {v[0]}" + (f" · {x['car']}" if x["car"] else ""), "href": pplink(x["name"]), "lv": lv})
+            ttl = "🪪 บัตร พขร. " + ("ใกล้หมดอายุ" if lv == "soon" else "หมดอายุแล้ว")
+        return {"title": ttl, "stats": [["จำนวน", f"{len(items)} รายการ", lv if items else ""]], "items": items or [{"t": "✅ ไม่มี", "sub": "", "href": ""}]}
+    # 4) รถตามเงื่อนไข: Meter / สำรอง / น้ำหนัก / สาย / คลัง
+    conds, label = [], []
+    if has("meter", "มิเตอร์"):
+        want = "ไม่มี" if has("ไม่มี", "ไม่ได้ติด", "ไม่ติด") else "มี"
+        conds.append(lambda c, w=want: info.get(c, {}).get("Meter", "") == w)
+        label.append(f"Meter {want}")
+    if has("สำรอง"):
+        conds.append(lambda c: c in spare or info.get(c, {}).get("สถานะรถ", "") == "สำรอง")
+        label.append("รถสำรอง")
+    mw = re.search(r"(\d+)\s*(ตัน|tons?)", qq)
+    if mw:
+        w = int(mw.group(1))
+        conds.append(lambda c, w=w: (lambda d: bool(d) and int(d.group(0)) == w)(re.search(r"\d+", info.get(c, {}).get("น้ำหนัก", ""))))
+        label.append(f"{w} ตัน")
+    if has("trailer", "เทรลเลอร์", "หัวลาก"):
+        conds.append(lambda c: "trailer" in info.get(c, {}).get("น้ำหนัก", "").lower())
+        label.append("Trailer")
+    ms = re.search(r"(\d+)\s*(เมตร|m\b)", qq)
+    if ms:
+        L = ms.group(1)
+        conds.append(lambda c, L=L: re.sub(r"\D", "", info.get(c, {}).get("ขนาดสายแก๊ส", "")) == L)
+        label.append(f"สาย {L} เมตร")
+    for d in depots:
+        tok = d.split()[0].lower()
+        if d.lower() in qq or re.search(r"(^|[^a-z])" + re.escape(tok) + r"($|[^a-z])", qq):
+            conds.append(lambda c, d=d: d in dep.get(c, {}) and dep[c][d]["ok"] and dep[c][d]["level"] != "expired")
+            label.append(f"เข้า {d} ได้")
+    if conds:
+        hits = sorted([c for c in info if all(f(c) for f in conds)], key=_car_key)
+        return {"title": "🚛 รถ " + " · ".join(label), "stats": [["จำนวน", f"{len(hits)} คัน", ""]],
+                "items": [car_item(c) for c in hits] or [{"t": "ไม่มีรถที่ตรงเงื่อนไข", "sub": "", "href": ""}]}
+    return None
 
 
 class CarInfoItem(BaseModel):
