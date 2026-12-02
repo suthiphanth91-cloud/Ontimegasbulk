@@ -414,15 +414,17 @@ _MENU_EXTRA = """  <style>
   .side .mgh.in{color:#2563eb}
   .side .menu.sub{font-size:13px;font-weight:600;padding-left:26px}
   @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} #sideX,#sideO{display:none !important} }
-  #sideX{position:absolute;top:8px;right:-13px;width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;font-size:13px;line-height:1;box-shadow:0 2px 6px rgba(0,0,0,.12);z-index:21}
-  #sideO{position:fixed;bottom:12px;left:12px;z-index:30;display:none;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:6px 10px;font-size:16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.15)}
-  @media (min-width:821px){ html.sidex body{padding-left:0 !important} html.sidex .side{display:none !important} html.sidex #sideO{display:block} }
+  #sideX{order:-1;display:flex;align-items:center;justify-content:center;gap:6px;width:100%;border:1px solid var(--line);background:var(--plane,#f3f4f6);color:var(--ink);border-radius:10px;padding:7px 8px;cursor:pointer;font:inherit;font-size:13px;font-weight:700;margin-bottom:4px}
+  #sideX:hover,#sideO:hover{background:#e0e7ff}
+  #sideO{position:fixed;left:0;top:0;bottom:0;width:30px;z-index:30;display:none;border:0;border-right:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;
+    padding:14px 0;font:inherit;font-size:13px;font-weight:700;writing-mode:vertical-rl;text-align:start;letter-spacing:1px}
+  @media (min-width:821px){ html.sidex body{padding-left:30px !important} html.sidex .side{display:none !important} html.sidex #sideO{display:block} }
   </style>
-  <button type="button" id="sideX" title="ซ่อนแถบเมนู">«</button>
+  <button type="button" id="sideX" title="ย่อแถบเมนู">« ย่อเมนู</button>
   <script>
   (function(){ var k = 'gb_side_hidden', h = document.documentElement;
     try{ if(localStorage.getItem(k) === '1') h.classList.add('sidex'); }catch(e){}
-    var o = document.createElement('button'); o.type = 'button'; o.id = 'sideO'; o.title = 'แสดงแถบเมนู'; o.textContent = '☰ เมนู';
+    var o = document.createElement('button'); o.type = 'button'; o.id = 'sideO'; o.title = 'กดเพื่อเปิดแถบเมนู'; o.textContent = '☰ เมนู »';
     document.addEventListener('DOMContentLoaded', function(){ document.body.appendChild(o); });
     function set(v){ h.classList.toggle('sidex', v); try{ localStorage.setItem(k, v ? '1' : '0'); }catch(e){} window.dispatchEvent(new Event('resize')); }
     document.getElementById('sideX').onclick = function(){ set(true); };
