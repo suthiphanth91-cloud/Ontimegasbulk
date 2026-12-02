@@ -7977,9 +7977,7 @@ PLAN_HTML = """<!doctype html>
   .dpwrap .dlg b{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
   .dpwrap .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
   .dpwrap td.dp{cursor:pointer}
-  #carInfoBox table{width:auto}
-  #carInfoBox th,#carInfoBox td{padding:3px 12px;font-size:12.5px}
-  #carInfoBox .dch{max-width:760px}
+  .dpwrap td.ci,.dpwrap th.ci{background:#f8fafc;color:#334155}
   .dpwrap td.dp:hover{outline:2px solid #2563eb;outline-offset:-2px}
   .dpwrap .nm label{cursor:pointer}
   .dpb{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit;font-size:13px}
@@ -8795,7 +8793,7 @@ const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพ
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car'){ loadCarInfo(); loadDepot(); } else loadDocs(); });
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
 }, 0);
 async function loadDocs(){
   let box = document.getElementById('depotBox');
@@ -8959,8 +8957,18 @@ async function loadDepot(){
   let box = document.getElementById('depotBox');
   if(!box){ box = document.createElement('div'); box.id = 'depotBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
   box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดสถานะเข้าคลังแก๊ส…</p></div>';
+  const ciP = fetch('/api/plan/car-info').then(r => r.ok ? r.json() : null).catch(() => null);   // ข้อมูลรถ (น้ำหนัก/สายแก๊ส/Meter/สถานะรถ) ใส่เป็นคอลัมน์หน้าคลัง
   let j; try{ const r = await fetch('/api/plan/depot-pass'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
   catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านสถานะเข้าคลังแก๊สไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
+  const ci = await ciP, CI = {}, CIK = ci ? ci.cols.map((c, k) => k).filter(k => ci.cols[k] !== 'ทะเบียนรถ') : [];
+  if(ci) ci.cars.forEach(c => { CI[c.car] = c; });
+  const ciTone = (n, v) => (n === 'Meter' && v === 'ไม่มี') || (n === 'สถานะรถ' && v && v !== 'ใช้งาน') ? ' style="color:#b91c1c;font-weight:700"' : '';
+  const PAL = ['#3b82f6', '#22c55e', '#f97316', '#a855f7', '#dc2626', '#14b8a6', '#9ca3af'];
+  const ciChart = name => { const k = ci ? ci.cols.indexOf(name) : -1; if(k < 0) return '';
+    const c = {}; ci.cars.forEach(x => { const v = x.vals[k] || 'ว่าง'; c[v] = (c[v] || 0) + 1; });
+    const ks = Object.keys(c).sort((a, b) => c[b] - c[a]), t = ci.cars.length || 1;
+    return '<div class="dr"><span class="dl" style="width:110px">' + esc(name) + '</span><span class="db">' + ks.map((v, i) =>
+      '<i style="width:' + (c[v] / t * 100) + '%;background:' + (v === 'ว่าง' ? '#d1d5db;color:#374151' : PAL[i % PAL.length]) + '" data-tip="' + esc(name + ' · ' + v + ' ' + c[v] + ' คัน') + '">' + esc(v) + ' ' + c[v] + '</i>').join('') + '</span></div>'; };
   const q = (document.getElementById('dpQ') || {}).value || '';
   const fd = s => s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : '';
   const CC = [['ok', 'ผ่าน', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['expired', 'หมดอายุแล้ว', '#dc2626'], ['no', 'ไม่ผ่าน', '#9ca3af']];
@@ -8968,7 +8976,8 @@ async function loadDepot(){
     j.cars.forEach(x => { const it = x.items[d]; if(!it) return; c[it.level || (it.ok ? 'ok' : 'no')]++; }); return [d, c]; });
   const tot = Math.max(1, ...cnt.map(x => x[1].ok + x[1].soon + x[1].expired + x[1].no));
   const nEx = j.alerts.filter(a => a.level === 'expired').length, nSo = j.alerts.length - nEx;
-  const al = '<div class="dch">' + cnt.map(([d, c]) => '<div class="dr"><span class="dl">' + esc(d) + '</span><span class="db">' +
+  const al = (ci ? '<div class="dch">' + ['สถานะรถ', 'น้ำหนัก', 'Meter', 'ขนาดสายแก๊ส'].map(ciChart).join('') + '</div>' : '') +
+    '<div class="dch">' + cnt.map(([d, c]) => '<div class="dr"><span class="dl" style="width:110px">' + esc(d) + '</span><span class="db">' +
       CC.filter(k => c[k[0]]).map(k => '<i style="width:' + (c[k[0]] / tot * 100) + '%;background:' + k[2] + '" data-tip="' + esc(d + ' · ' + k[1] + ' ' + c[k[0]] + ' คัน') + '">' + c[k[0]] + '</i>').join('') +
       '</span></div>').join('') +
     '<div class="dlg">' + CC.map(k => '<span><b style="background:' + k[2] + '"></b>' + k[1] + '</span>').join('') + '</div></div>' +
@@ -8977,17 +8986,19 @@ async function loadDepot(){
     (it.ok ? '✓ ผ่าน' : esc(it.status || '–')) + (it.exp ? '<br><small>' + fd(it.exp) + '</small>' : '') + '</td>';
   const draw = () => {
     const qq = ((document.getElementById('dpQ') || {}).value || '').toLowerCase();
-    const list = j.cars.filter(c => !qq || c.car.toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
-    box.querySelector('tbody').innerHTML = list.map(c => '<tr><td class="nm"><label><input type="checkbox" class="dpc" value="' + esc(c.car) + '"' + (DP_SEL.has(c.car) ? ' checked' : '') + '> ' + esc(c.car) + '</label></td>' +
-      j.depots.map(d => cell(c.items[d], c.car, d)).join('') + '</tr>').join('');
+    const list = j.cars.filter(c => !qq || (c.car + ' ' + (CI[c.car] ? CI[c.car].vals.join(' ') : '')).toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
+    box.querySelector('tbody').innerHTML = list.map(c => { const x = CI[c.car];
+      return '<tr><td class="nm"><label><input type="checkbox" class="dpc" value="' + esc(c.car) + '"' + (DP_SEL.has(c.car) ? ' checked' : '') + '> ' + esc(c.car) + '</label>' + (x && x.spare ? ' <small class="mut">(สำรอง)</small>' : '') + '</td>' +
+        CIK.map(k => { const v = x ? x.vals[k] : ''; return '<td class="ci"' + ciTone(ci.cols[k], v) + '>' + esc(v || '–') + '</td>'; }).join('') +
+        j.depots.map(d => cell(c.items[d], c.car, d)).join('') + '</tr>'; }).join('');
     dpCount();
   };
   const dpCount = () => { const b = box.querySelector('#dpBulk'); b.textContent = '✏️ แก้ที่ติ๊กไว้ (' + DP_SEL.size + ' คัน)'; b.disabled = !DP_SEL.size; };
-  box.innerHTML = '<div class="bx"><div class="hd"><span>⛽ สถานะเข้าคลังแก๊ส</span></div>' + al +
+  box.innerHTML = '<div class="bx"><div class="hd"><span>🚛 ข้อมูลรถ · ⛽ สถานะเข้าคลังแก๊ส</span></div>' + al +
     (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
-    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ" autocomplete="off" value="' + esc(q) + '"> <button type="button" class="dpb" id="dpAll">☑ เลือกทุกคันที่เห็น</button> <button type="button" class="dpb" id="dpNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dpBulk"></button></div>' +
-    '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
-    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
+    '<div class="tl"><input id="dpQ" type="search" placeholder="🔍 ค้นเบอร์รถ / น้ำหนัก / สายแก๊ส" autocomplete="off" value="' + esc(q) + '"> <button type="button" class="dpb" id="dpAll">☑ เลือกทุกคันที่เห็น</button> <button type="button" class="dpb" id="dpNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dpBulk"></button></div>' +
+    '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + CIK.map(k => '<th class="ci">' + esc(ci.cols[k]) + '</th>').join('') + j.depots.map(d => '<th>' + esc(d) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
+    '<p class="tipd">✏️ กดช่องเพื่อแก้ทีละคัน · ติ๊กหลายคันแล้วกด “แก้ที่ติ๊กไว้” · บันทึกลงแท็บ “ข้อมูลรถ” ทันที (ประวัติอยู่ในแท็บ StatusLog) · คอลัมน์น้ำหนัก–สถานะรถ อ่านอย่างเดียว แก้ที่ชีต · ตัวแดง = ไม่มี Meter / ไม่ใช่ “ใช้งาน” · 🔴 หมดอายุแล้ว · 🟠 จะหมดภายใน ' + j.warn_days + ' วัน</p></div>';
   box.querySelector('#dpQ').addEventListener('input', draw);
   box.querySelector('#dpAll').onclick = () => { box.querySelectorAll('.dpc').forEach(x => DP_SEL.add(x.value)); draw(); };
   box.querySelector('#dpNone').onclick = () => { DP_SEL.clear(); draw(); };
