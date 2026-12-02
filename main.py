@@ -413,8 +413,22 @@ _MENU_EXTRA = """  <style>
   .side details.mg:not([open])>summary::after{transform:rotate(-90deg)}
   .side .mgh.in{color:#2563eb}
   .side .menu.sub{font-size:13px;font-weight:600;padding-left:26px}
-  @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} }
+  @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} #sideX,#sideO{display:none !important} }
+  #sideX{position:absolute;top:8px;right:-13px;width:26px;height:26px;border-radius:50%;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;font-size:13px;line-height:1;box-shadow:0 2px 6px rgba(0,0,0,.12);z-index:21}
+  #sideO{position:fixed;bottom:12px;left:12px;z-index:30;display:none;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:6px 10px;font-size:16px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+  @media (min-width:821px){ html.sidex body{padding-left:0 !important} html.sidex .side{display:none !important} html.sidex #sideO{display:block} }
   </style>
+  <button type="button" id="sideX" title="ซ่อนแถบเมนู">«</button>
+  <script>
+  (function(){ var k = 'gb_side_hidden', h = document.documentElement;
+    try{ if(localStorage.getItem(k) === '1') h.classList.add('sidex'); }catch(e){}
+    var o = document.createElement('button'); o.type = 'button'; o.id = 'sideO'; o.title = 'แสดงแถบเมนู'; o.textContent = '☰ เมนู';
+    document.addEventListener('DOMContentLoaded', function(){ document.body.appendChild(o); });
+    function set(v){ h.classList.toggle('sidex', v); try{ localStorage.setItem(k, v ? '1' : '0'); }catch(e){} window.dispatchEvent(new Event('resize')); }
+    document.getElementById('sideX').onclick = function(){ set(true); };
+    o.onclick = function(){ set(false); };
+  })();
+  </script>
   <script>
   (function(){ var k = 'gb_menu_closed', c = {}; try{ c = JSON.parse(localStorage.getItem(k) || '{}'); }catch(e){}
     var mob = window.matchMedia('(max-width:820px)').matches;
@@ -422,6 +436,109 @@ _MENU_EXTRA = """  <style>
       if(!mob && c[d.dataset.g] && !d.querySelector('.menu.on')) d.open = false;
       d.addEventListener('toggle', function(){ c[d.dataset.g] = !d.open; try{ localStorage.setItem(k, JSON.stringify(c)); }catch(e){} });
     }); })();
+  </script>
+"""
+
+
+_NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเตือนบัตร พขร. ใกล้หมดอายุ">🔔 แจ้งเตือน <b id="notiN" hidden></b></a>
+  <style>
+  #notiN{background:#dc2626;color:#fff;border-radius:10px;padding:0 7px;font-size:11.5px;margin-left:4px}
+  #notiP{position:fixed;right:16px;bottom:16px;width:400px;max-width:calc(100vw - 32px);max-height:75vh;overflow:auto;background:var(--card,#fff);color:var(--ink,#111);
+    border:1px solid var(--line,#e5e7eb);border-radius:14px;box-shadow:0 12px 32px rgba(0,0,0,.25);z-index:80;font-size:13px}
+  #notiP .nh{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;font-weight:800;font-size:15px;border-bottom:1px solid var(--line,#e5e7eb);position:sticky;top:0;background:inherit}
+  #notiP .nh button{border:0;background:none;font-size:16px;cursor:pointer;color:inherit}
+  #notiP .ns{padding:8px 14px;display:flex;gap:6px;flex-wrap:wrap}
+  #notiP .ns button{border:1px solid var(--line,#e5e7eb);background:none;color:inherit;border-radius:8px;padding:3px 10px;cursor:pointer;font:inherit}
+  #notiP .ns button.on{background:#2563eb;color:#fff;border-color:#2563eb}
+  #notiP a.ni{display:block;padding:7px 14px;border-top:1px solid var(--line,#e5e7eb);color:inherit;text-decoration:none}
+  #notiP a.ni:hover{background:rgba(37,99,235,.08)}
+  #notiP .ni small{color:#6b7280}
+  #notiP .ni.soon b.d{color:#c2410c}
+  #notiP .ni.expired b.d{color:#b91c1c}
+  #notiC{position:fixed;top:12px;right:12px;width:330px;max-width:calc(100vw - 24px);z-index:85;display:flex;flex-direction:column;gap:10px;max-height:calc(100vh - 24px);overflow:auto;padding:2px}
+  #notiC .nbar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fff1f2;border:1px solid #fecdd3;color:#be123c;border-radius:12px;padding:7px 10px;font-weight:700;font-size:13px}
+  #notiC .nbar button{background:#dc2626;color:#fff;border:0;border-radius:999px;padding:5px 12px;font:inherit;font-weight:700;cursor:pointer}
+  #notiC .nc{background:#faf5ff;color:#111827;border:1px solid #ddd6fe;border-left:5px solid #7c3aed;border-radius:14px;padding:12px 14px;box-shadow:0 8px 22px rgba(76,29,149,.18);font-size:13px}
+  #notiC .nc.expired{border-left-color:#dc2626;background:#fff5f5;border-color:#fecaca}
+  #notiC .nt{display:flex;justify-content:space-between;align-items:center;gap:6px;font-weight:800;color:#6d28d9}
+  #notiC .nc.expired .nt{color:#b91c1c}
+  #notiC .nt small{background:#f3f4f6;color:#374151;border-radius:999px;padding:2px 9px;font-weight:600}
+  #notiC .nn{font-size:22px;font-weight:900;margin:4px 0 6px}
+  #notiC .nr{display:flex;gap:10px;margin:2px 0}
+  #notiC .nr span{color:#6b7280;width:78px;flex:none}
+  #notiC .nr b.d{color:#c2410c}
+  #notiC .nc.expired .nr b.d{color:#b91c1c}
+  #notiC .na{display:flex;gap:8px;margin-top:10px}
+  #notiC .na a{flex:none;border:1px solid #c4b5fd;color:#6d28d9;border-radius:10px;padding:9px 12px;text-decoration:none;font-weight:700}
+  #notiC .na button{flex:1;background:#7c3aed;color:#fff;border:0;border-radius:10px;padding:10px;font:inherit;font-weight:800;cursor:pointer}
+  #notiC .nc.expired .na button{background:#dc2626}
+  </style>
+  <script>
+  (function(){
+    var J = null, F = 'soon';
+    function e(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+    function fd(s){ return s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4); }
+    function draw(){
+      var p = document.getElementById('notiP'); if(!p || !J) return;
+      var l = J.items.filter(function(x){ return F === 'all' || x.level === F; });
+      p.innerHTML = '<div class="nh"><span>🔔 แจ้งเตือนหมดอายุ</span><button type="button" data-nx="1" title="ปิด">✕</button></div>' +
+        '<div class="ns"><button type="button" data-f="soon" class="' + (F === 'soon' ? 'on' : '') + '">🟠 ใกล้หมด ' + J.soon + '</button>' +
+        '<button type="button" data-f="expired" class="' + (F === 'expired' ? 'on' : '') + '">🔴 หมดแล้ว ' + J.expired + '</button>' +
+        '<button type="button" data-f="all" class="' + (F === 'all' ? 'on' : '') + '">ทั้งหมด</button></div>' +
+        J.notes.map(function(n){ return '<p style="padding:0 14px;color:#b91c1c">⚠ ' + e(n) + '</p>'; }).join('') +
+        (l.map(function(x){
+          return '<a class="ni ' + x.level + '" href="' + (x.kind === 'car' ? '/plan/cars' : '/plan/people') + '">' + (x.kind === 'car' ? '🚛 ' : '👤 ') + '<b>' + e(x.who) + '</b>' +
+            (x.kind === 'driver' && x.car ? ' <small>(' + e(x.car) + ')</small>' : '') + '<br>' + e(x.what) + ' — ' + fd(x.exp) + ' · <b class="d">' +
+            (x.level === 'expired' ? 'หมดแล้ว ' + (-x.days) + ' วัน' : x.days === 0 ? 'หมดวันนี้' : 'อีก ' + x.days + ' วัน') + '</b></a>';
+        }).join('') || '<p style="padding:8px 14px;color:#15803d">✅ ไม่มีรายการ</p>') +
+        '<p style="padding:8px 14px;color:#6b7280;font-size:12px">บัตร/ใบขับขี่ พขร. เตือนก่อน ' + J.doc_days + ' วัน</p>';
+    }
+    function open(){
+      var p = document.getElementById('notiP');
+      if(p){ p.remove(); return; }
+      p = document.createElement('div'); p.id = 'notiP'; document.body.appendChild(p);
+      p.addEventListener('click', function(ev){
+        var f = ev.target.closest('[data-f]'); if(f){ F = f.dataset.f; draw(); return; }
+        if(ev.target.closest('[data-nx]')) p.remove();
+      });
+      if(J) draw(); else p.innerHTML = '<p style="padding:14px">⏳ กำลังโหลด…</p>';
+    }
+    document.getElementById('notiBtn').addEventListener('click', function(ev){ ev.preventDefault(); open(); });
+    fetch('/api/plan/notify?kind=driver').then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
+      if(!j) return; J = j;
+      var n = document.getElementById('notiN');
+      if(j.soon || j.expired){ n.textContent = j.soon + j.expired; n.hidden = false; }
+      if(!j.soon && j.expired) F = 'expired';
+      draw(); cards();
+    }).catch(function(){});
+    // การ์ดเด้งมุมขวาบน: ขึ้นทุกครั้งที่เปิดหน้า จนกว่าจะกด “รับทราบ” (จำในเครื่องนี้ · ใกล้หมด → หมดแล้ว = เด้งใหม่)
+    var AK = 'gb_noti_ack', SHOW = 3;
+    function acks(){ try{ return JSON.parse(localStorage.getItem(AK) || '{}'); }catch(x){ return {}; } }
+    function key(x){ return [x.kind, x.who, x.what, x.exp, x.level].join('|'); }
+    function ack(list){ var a = acks(), keep = {}; J.items.forEach(function(x){ if(a[key(x)]) keep[key(x)] = 1; });
+      list.forEach(function(x){ keep[key(x)] = 1; }); try{ localStorage.setItem(AK, JSON.stringify(keep)); }catch(x){} cards(); }
+    var T0 = new Date(), HM = ('0' + T0.getHours()).slice(-2) + ':' + ('0' + T0.getMinutes()).slice(-2);
+    function cards(){
+      var a = acks(), l = J.items.filter(function(x){ return !a[key(x)]; });
+      var c = document.getElementById('notiC');
+      if(!l.length){ if(c) c.remove(); return; }
+      if(!c){ c = document.createElement('div'); c.id = 'notiC'; document.body.appendChild(c);
+        c.addEventListener('click', function(ev){
+          var b = ev.target.closest('[data-ack]'); if(b){ var a2 = acks(), l2 = J.items.filter(function(x){ return !a2[key(x)]; }); ack(b.dataset.ack === 'all' ? l2 : [l2[+b.dataset.ack]]); }
+        }); }
+      c.innerHTML = (l.length > SHOW ? '<div class="nbar"><span>⛔ รอยืนยันอีก ' + (l.length - SHOW) + ' รายการ</span><button type="button" data-ack="all">รับทราบทั้งหมด</button></div>' : '') +
+        l.slice(0, SHOW).map(function(x, i){
+          var ex = x.level === 'expired';
+          return '<div class="nc ' + x.level + '"><div class="nt"><span>' + (ex ? '⛔ หมดอายุแล้ว' : '⏰ ใกล้หมดอายุ') + '</span><small>แจ้ง ' + HM + ' น.</small></div>' +
+            '<div class="nn">' + e(x.who) + '</div>' +
+            '<div class="nr"><span>ประเภท</span><b>' + e(x.what) + '</b></div>' +
+            (x.kind === 'driver' ? '<div class="nr"><span>ประจำรถ</span><b>' + e(x.car || '–') + '</b></div>' : '') +
+            '<div class="nr"><span>วันหมดอายุ</span><b>' + fd(x.exp) + '</b></div>' +
+            '<div class="nr"><span>เหลือ</span><b class="d">' + (ex ? 'หมดแล้ว ' + (-x.days) + ' วัน' : x.days === 0 ? 'หมดวันนี้' : x.days + ' วัน') + '</b></div>' +
+            '<div class="na"><a href="' + (x.kind === 'car' ? '/plan/cars' : '/plan/people') + '">✏️ ไปแก้</a><button type="button" data-ack="' + i + '">รับทราบ</button></div></div>';
+        }).join('');
+    }
+  })();
   </script>
 """
 
@@ -443,6 +560,8 @@ def _nav(html: str, request: Request) -> str:
                  + "".join(link(u, t, "menu sub") for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
     menu += _MENU_EXTRA
+    if "plan" in perms and here == "/plan/people":     # แจ้งเตือนบัตร พขร. เฉพาะหน้าคนพร้อมรับงาน
+        menu += _NOTI_HTML
     side = ('<aside class="side">\n' + menu +
             '  <a class="menu out" href="/logout" title="ออกจากระบบ">🚪<span>ออกจากระบบ</span></a>\n</aside>')
     html = re.sub(r'<aside class="side">.*?</aside>', lambda _m: side, html, count=1, flags=re.S)
@@ -4229,6 +4348,7 @@ def _depot_cols(cs: dict) -> list:
     return out
 
 
+DOC_WARN_DAYS = int(os.environ.get("DOC_WARN_DAYS", "30") or 30)      # บัตร/ใบขับขี่ พขร. เตือนล่วงหน้ากี่วัน
 DRV_DOC_START = os.environ.get("DRV_DOC_START", "สถานะใบอนุญาต")   # หัวกลุ่มแรกในแท็บข้อมูลพขร. ที่เริ่มดึงมาแสดง
 _DOC_BAD = ("หมดอายุ", "ไม่มี", "ยังเข้าไม่ได้", "ไม่ผ่าน", "ยังไม่")
 
@@ -4273,7 +4393,7 @@ def driver_docs():
     h, cols, st_col, car_col, norm = L["h"], L["cols"], L["st_col"], L["car_col"], _norm_ws
     ix = {"ชื่อ-สกุล": L["name_col"]}
     today = _today_thai()
-    soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DEPOT_WARN_DAYS)).strftime("%Y-%m-%d")
+    soon = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=DOC_WARN_DAYS)).strftime("%Y-%m-%d")
     people, seen, opts = [], set(), [set() for _ in cols]
     for r in grid[max(h + 1, READY_DRIVER_FIRST_ROW - 1):]:
         nm = norm(_cell(r, ix["ชื่อ-สกุล"]))
@@ -4300,7 +4420,36 @@ def driver_docs():
         people.append({"name": nm, "car": norm(_cell(r, car_col)) if car_col is not None else "", "vals": vals})
     people.sort(key=lambda x: x["name"])
     return {"cols": [{"group": c["group"], "name": c["name"], "opts": sorted(o)[:30]} for c, o in zip(cols, opts)], "people": people,
-            "today": today, "warn_days": DEPOT_WARN_DAYS, "block": _status_block()}
+            "today": today, "warn_days": DOC_WARN_DAYS, "block": _status_block()}
+
+
+@app.get("/api/plan/notify", include_in_schema=False)
+def plan_notify(kind: str = ""):
+    """แจ้งเตือนรวม: บัตร/ใบอนุญาต พขร. และใบผ่านคลังแก๊สของรถ ที่หมดอายุแล้ว / ใกล้หมด (เฉพาะช่องที่มีวันหมดอายุ)"""
+    items, notes = [], []
+    today = datetime.strptime(_today_thai(), "%Y-%m-%d")
+    try:
+        d = driver_docs()
+        for pp in d["people"]:
+            for c, v in zip(d["cols"], pp["vals"]):
+                if not v[1] or "หมดอายุ" not in c["name"]:
+                    continue
+                exp = _depot_date(v[0])
+                if not exp:
+                    continue
+                items.append({"kind": "driver", "who": pp["name"], "car": pp["car"], "what": c["name"].replace("วันหมดอายุ", "").strip() or c["name"],
+                              "exp": exp, "days": (datetime.strptime(exp, "%Y-%m-%d") - today).days, "level": "expired" if v[1] == "bad" else "soon"})
+    except Exception as e:
+        notes.append(f"อ่านข้อมูลพขร. ไม่ได้ — {getattr(e, 'detail', type(e).__name__)}")
+    try:
+        for a in ([] if kind == "driver" else depot_pass()["alerts"]):
+            items.append({"kind": "car", "who": a["car"], "car": a["car"], "what": "ใบผ่านคลัง " + a["depot"],
+                          "exp": a["exp"], "days": a["days"], "level": a["level"]})
+    except Exception as e:
+        notes.append(f"อ่านใบผ่านคลังแก๊สไม่ได้ — {getattr(e, 'detail', type(e).__name__)}")
+    items.sort(key=lambda x: (x["level"] != "soon", x["days"] if x["level"] == "soon" else -x["days"], x["who"]))
+    return {"items": items, "soon": sum(x["level"] == "soon" for x in items), "expired": sum(x["level"] == "expired" for x in items),
+            "doc_days": DOC_WARN_DAYS, "depot_days": DEPOT_WARN_DAYS, "notes": notes, "today": _today_thai()}
 
 
 class DocItem(BaseModel):
