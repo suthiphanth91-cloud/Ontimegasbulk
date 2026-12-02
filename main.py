@@ -4534,6 +4534,34 @@ def driver_docs_edit(p: DocEdit):
     return {"ok": True, "cells": len(data), "conflicts": conflicts}
 
 
+CAR_INFO_COLS = [c.strip() for c in os.environ.get("CAR_INFO_COLS", "ทะเบียนรถ,ประเภทรถ,น้ำหนัก,น้ำหนักรถเบา,ขนาดสายแก๊ส,Meter,สถานะรถ").split(",") if c.strip()]
+
+
+@app.get("/api/plan/car-info", include_in_schema=False)
+def car_info():
+    """แท็บข้อมูลรถ: ทะเบียน / น้ำหนัก / น้ำหนักรถเบา / ขนาดสายแก๊ส / Meter / สถานะรถ — อ่านอย่างเดียว"""
+    cs = _ready_sheet(READY_CAR_TAB, ["เบอร์รถ", "ทะเบียนรถ"], _today_thai(), 0, sid=STATUS_SHEET_ID)
+    if not cs["head"]:
+        raise HTTPException(502, cs["note"] or "อ่านแท็บข้อมูลรถไม่ได้")
+    head = [_norm_ws(h) for h in cs["head"]]
+    cols = []
+    for want in CAR_INFO_COLS:
+        i = next((k for k, h in enumerate(head) if h == want), None)
+        if i is None:
+            i = next((k for k, h in enumerate(head) if h.startswith(want) and not h.startswith("วันหมดอายุ")), None)
+        if i is not None and i not in [c[1] for c in cols]:
+            cols.append((head[i], i))
+    spare = {_car_key(c) for c in READY_SPARE_CARS}
+    cars, seen = [], set()
+    for r in cs["rows"]:
+        car = r["key"]
+        if not _CAR_RE.match(car) or _car_key(car) in seen:
+            continue
+        seen.add(_car_key(car))
+        cars.append({"car": car, "spare": _car_key(car) in spare, "vals": [_cell(r["cells"], i) for _, i in cols]})
+    return {"cols": [c[0] for c in cols], "cars": cars}
+
+
 class DepotItem(BaseModel):
     car: str
     old_status: str = ""
@@ -7925,32 +7953,35 @@ PLAN_HTML = """<!doctype html>
   body.ahonly #ahPop{position:static;background:none;padding:14px;display:block;z-index:auto}
   body.ahonly #ahPop .bx{box-shadow:none;border:1px solid var(--line)}
   body.ahonly #ahPop [data-x],body.ahonly #ahPop .tabs{display:none}
-  #depotBox{padding:0 14px 20px}
-  #depotBox .bx{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px;font-size:13px}
-  #depotBox .hd{font-weight:800;font-size:15px;margin-bottom:6px}
-  #depotBox .tw{overflow:auto;max-height:60vh}
-  #depotBox table{border-collapse:collapse;width:100%}
-  #depotBox th,#depotBox td{border-bottom:1px solid var(--line);padding:4px 8px;text-align:center;white-space:nowrap}
-  #depotBox thead th{position:sticky;top:0;background:var(--card);z-index:2}
-  #depotBox .nm{text-align:left;font-weight:700;position:sticky;left:0;background:var(--card)}
-  #depotBox td.dp.ok{color:#1d4ed8;font-weight:700}
-  #depotBox td.dp.no{color:#b91c1c}
-  #depotBox td.dp.soon{background:#ffedd5;color:#9a3412}
-  #depotBox td.dp.expired{background:#fee2e2;color:#991b1b}
-  #depotBox .wn{background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:8px 12px}
-  #depotBox .dch{margin:8px 0 10px;display:flex;flex-direction:column;gap:6px}
-  #depotBox .dr{display:flex;align-items:center;gap:8px}
-  #depotBox .dl{width:80px;font-weight:700;flex:none}
-  #depotBox .db{flex:1;display:flex;gap:2px;height:22px}
-  #depotBox .db i{display:flex;align-items:center;justify-content:center;color:#fff;font-style:normal;font-size:11.5px;font-weight:700;min-width:22px}
-  #depotBox .db i:first-child{border-radius:4px 0 0 4px}
-  #depotBox .db i:last-child{border-radius:0 4px 4px 0}
-  #depotBox .dlg{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut,#6b7280)}
-  #depotBox .dlg b{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
-  #depotBox .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
-  #depotBox td.dp{cursor:pointer}
-  #depotBox td.dp:hover{outline:2px solid #2563eb;outline-offset:-2px}
-  #depotBox .nm label{cursor:pointer}
+  .dpwrap{padding:0 14px 20px}
+  .dpwrap .bx{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:14px;font-size:13px}
+  .dpwrap .hd{font-weight:800;font-size:15px;margin-bottom:6px}
+  .dpwrap .tw{overflow:auto;max-height:60vh}
+  .dpwrap table{border-collapse:collapse;width:100%}
+  .dpwrap th,.dpwrap td{border-bottom:1px solid var(--line);padding:4px 8px;text-align:center;white-space:nowrap}
+  .dpwrap thead th{position:sticky;top:0;background:var(--card);z-index:2}
+  .dpwrap .nm{text-align:left;font-weight:700;position:sticky;left:0;background:var(--card)}
+  .dpwrap td.dp.ok{color:#1d4ed8;font-weight:700}
+  .dpwrap td.dp.no{color:#b91c1c}
+  .dpwrap td.dp.soon{background:#ffedd5;color:#9a3412}
+  .dpwrap td.dp.expired{background:#fee2e2;color:#991b1b}
+  .dpwrap .wn{background:#fff7ed;border:1px solid #fdba74;border-radius:10px;padding:8px 12px}
+  .dpwrap .dch{margin:8px 0 10px;display:flex;flex-direction:column;gap:6px}
+  .dpwrap .dr{display:flex;align-items:center;gap:8px}
+  .dpwrap .dl{width:80px;font-weight:700;flex:none}
+  .dpwrap .db{flex:1;display:flex;gap:2px;height:22px}
+  .dpwrap .db i{display:flex;align-items:center;justify-content:center;color:#fff;font-style:normal;font-size:11.5px;font-weight:700;min-width:22px}
+  .dpwrap .db i:first-child{border-radius:4px 0 0 4px}
+  .dpwrap .db i:last-child{border-radius:0 4px 4px 0}
+  .dpwrap .dlg{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--mut,#6b7280)}
+  .dpwrap .dlg b{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+  .dpwrap .dwn{margin:0 0 8px;font-weight:700;color:#991b1b}
+  .dpwrap td.dp{cursor:pointer}
+  #carInfoBox table{width:auto}
+  #carInfoBox th,#carInfoBox td{padding:3px 12px;font-size:12.5px}
+  #carInfoBox .dch{max-width:760px}
+  .dpwrap td.dp:hover{outline:2px solid #2563eb;outline-offset:-2px}
+  .dpwrap .nm label{cursor:pointer}
   .dpb{padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer;font:inherit;font-size:13px}
   .dpb.pri{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:700}
   .dpb:disabled{opacity:.5;cursor:default}
@@ -7960,8 +7991,8 @@ PLAN_HTML = """<!doctype html>
   #dpPop .hd button{border:0;background:none;font-size:16px;cursor:pointer;color:var(--ink)}
   #dpPop label{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:8px 0}
   #dpPop select,#dpPop input{padding:6px 8px;border:1px solid var(--line);border-radius:8px;min-width:190px;font:inherit}
-  #depotBox .wn ul{margin:4px 0 0;padding-left:18px}
-  #depotBox #dpQ{padding:6px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 8px;min-width:200px}
+  .dpwrap .wn ul{margin:4px 0 0;padding-left:18px}
+  .dpwrap #dpQ{padding:6px 10px;border:1px solid var(--line);border-radius:8px;margin:4px 0 8px;min-width:200px}
   #ahPop .hd{display:flex;justify-content:space-between;align-items:center;gap:10px;font-weight:700;font-size:16px;margin-bottom:6px}
   #ahPop .hd button{border:0;background:none;font-size:20px;cursor:pointer;color:var(--mut)}
   #ahPop .tw{overflow:auto;max-height:70vh;border:1px solid var(--line);border-radius:10px}
@@ -8764,11 +8795,11 @@ const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพ
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'รถพร้อมใช้' : 'คนพร้อมรับงาน') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car'){ loadCarInfo(); loadDepot(); } else loadDocs(); });
 }, 0);
 async function loadDocs(){
   let box = document.getElementById('depotBox');
-  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; document.body.appendChild(box); }
+  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
   box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดข้อมูลพขร.…</p></div>';
   let j; try{ const r = await fetch('/api/plan/driver-docs'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
   catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านข้อมูลพขร. ไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
@@ -8855,6 +8886,35 @@ function dcEdit(j, names, k0, grp){
     }catch(e){ toast(e.message, true); b.disabled = false; b.textContent = '💾 บันทึก'; }
   };
 }
+async function loadCarInfo(){
+  let box = document.getElementById('carInfoBox');
+  if(!box){ box = document.createElement('div'); box.id = 'carInfoBox'; box.className = 'dpwrap'; const d = document.getElementById('depotBox'); d ? d.before(box) : document.body.appendChild(box); }
+  box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดข้อมูลรถ…</p></div>';
+  let j; try{ const r = await fetch('/api/plan/car-info'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
+  catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านข้อมูลรถไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
+  const PAL = ['#3b82f6', '#22c55e', '#f97316', '#a855f7', '#dc2626', '#14b8a6', '#9ca3af'];
+  const ci = n => j.cols.indexOf(n);
+  const chart = name => { const k = ci(name); if(k < 0) return '';
+    const c = {}; j.cars.forEach(x => { const v = x.vals[k] || 'ว่าง'; c[v] = (c[v] || 0) + 1; });
+    const ks = Object.keys(c).sort((a, b) => c[b] - c[a]), tot = j.cars.length || 1;
+    return '<div class="dr"><span class="dl" style="width:110px">' + esc(name) + '</span><span class="db">' + ks.map((v, i) =>
+      '<i style="width:' + (c[v] / tot * 100) + '%;background:' + (v === 'ว่าง' ? '#d1d5db;color:#374151' : PAL[i % PAL.length]) + '" data-tip="' + esc(name + ' · ' + v + ' ' + c[v] + ' คัน') + '">' + esc(v) + ' ' + c[v] + '</i>').join('') + '</span></div>'; };
+  const tone = (n, v) => (n === 'Meter' && v === 'ไม่มี') || (n === 'สถานะรถ' && v && v !== 'ใช้งาน') ? ' style="color:#b91c1c;font-weight:700"' : '';
+  const draw = () => {
+    const qq = (box.querySelector('#ciQ').value || '').toLowerCase();
+    const list = j.cars.filter(c => !qq || (c.car + ' ' + c.vals.join(' ')).toLowerCase().indexOf(qq) >= 0).sort((a, b) => cmpCar(a.car, b.car));
+    box.querySelector('tbody').innerHTML = list.map(c => '<tr><td class="nm">' + esc(c.car) + (c.spare ? ' <small class="mut">(สำรอง)</small>' : '') + '</td>' +
+      c.vals.map((v, k) => '<td' + tone(j.cols[k], v) + '>' + esc(v || '–') + '</td>').join('') + '</tr>').join('') || '<tr><td colspan="' + (j.cols.length + 1) + '" class="mut">ไม่พบ</td></tr>';
+    box.querySelector('#ciN').textContent = list.length + ' คัน';
+  };
+  box.innerHTML = '<div class="bx"><div class="hd"><span>🚛 ข้อมูลรถ</span></div>' +
+    '<div class="dch">' + ['สถานะรถ', 'น้ำหนัก', 'Meter', 'ขนาดสายแก๊ส'].map(chart).join('') + '</div>' +
+    '<div class="tl"><input id="ciQ" type="search" placeholder="🔍 ค้นเบอร์รถ / ทะเบียน / น้ำหนัก" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:240px;margin:4px 0 8px"> <span id="ciN" class="mut"></span></div>' +
+    '<div class="tw"><table><thead><tr><th class="nm">เบอร์รถ</th>' + j.cols.map(c => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody></tbody></table></div>' +
+    '<p class="tipd">ข้อมูลจากแท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) · ตัวแดง = ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</p></div>';
+  box.querySelector('#ciQ').addEventListener('input', draw);
+  draw();
+}
 const DP_SEL = new Set();
 function dpEdit(j, cars, dep){
   if(!cars.length) return;
@@ -8897,7 +8957,7 @@ function dpEdit(j, cars, dep){
 }
 async function loadDepot(){
   let box = document.getElementById('depotBox');
-  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; document.body.appendChild(box); }
+  if(!box){ box = document.createElement('div'); box.id = 'depotBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
   box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังโหลดสถานะเข้าคลังแก๊ส…</p></div>';
   let j; try{ const r = await fetch('/api/plan/depot-pass'); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
   catch(e){ box.innerHTML = '<div class="bx"><p style="color:#b91c1c">อ่านสถานะเข้าคลังแก๊สไม่ได้ — ' + esc(e.message) + '</p></div>'; return; }
