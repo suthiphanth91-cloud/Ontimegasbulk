@@ -440,7 +440,7 @@ _MENU_EXTRA = """  <style>
 """
 
 
-_NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเตือนบัตร พขร. ใกล้หมดอายุ">🔔 แจ้งเตือน <b id="notiN" hidden></b></a>
+_NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเตือนใกล้หมดอายุ">🔔 แจ้งเตือน <b id="notiN" hidden></b></a>
   <style>
   #notiN{background:#dc2626;color:#fff;border-radius:10px;padding:0 7px;font-size:11.5px;margin-left:4px}
   #notiP{position:fixed;right:16px;bottom:16px;width:400px;max-width:calc(100vw - 32px);max-height:75vh;overflow:auto;background:var(--card,#fff);color:var(--ink,#111);
@@ -491,7 +491,7 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
             (x.kind === 'driver' && x.car ? ' <small>(' + e(x.car) + ')</small>' : '') + '<br>' + e(x.what) + ' — ' + fd(x.exp) + ' · <b class="d">' +
             (x.level === 'expired' ? 'หมดแล้ว ' + (-x.days) + ' วัน' : x.days === 0 ? 'หมดวันนี้' : 'อีก ' + x.days + ' วัน') + '</b></a>';
         }).join('') || '<p style="padding:8px 14px;color:#15803d">✅ ไม่มีรายการ</p>') +
-        '<p style="padding:8px 14px;color:#6b7280;font-size:12px">บัตร/ใบขับขี่ พขร. เตือนก่อน ' + J.doc_days + ' วัน</p>';
+        '<p style="padding:8px 14px;color:#6b7280;font-size:12px">' + (KIND === 'car' ? 'ใบผ่านคลังแก๊สเตือนก่อน ' + J.depot_days : 'บัตร/ใบขับขี่ พขร. เตือนก่อน ' + J.doc_days) + ' วัน</p>';
     }
     function open(){
       var p = document.getElementById('notiP');
@@ -504,7 +504,8 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
       if(J) draw(); else p.innerHTML = '<p style="padding:14px">⏳ กำลังโหลด…</p>';
     }
     document.getElementById('notiBtn').addEventListener('click', function(ev){ ev.preventDefault(); open(); });
-    fetch('/api/plan/notify?kind=driver').then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
+    var KIND = location.pathname === '/plan/cars' ? 'car' : 'driver';
+    fetch('/api/plan/notify?kind=' + KIND).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
       if(!j) return; J = j;
       var n = document.getElementById('notiN');
       if(j.soon || j.expired){ n.textContent = j.soon + j.expired; n.hidden = false; }
@@ -535,7 +536,7 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
             (x.kind === 'driver' ? '<div class="nr"><span>ประจำรถ</span><b>' + e(x.car || '–') + '</b></div>' : '') +
             '<div class="nr"><span>วันหมดอายุ</span><b>' + fd(x.exp) + '</b></div>' +
             '<div class="nr"><span>เหลือ</span><b class="d">' + (ex ? 'หมดแล้ว ' + (-x.days) + ' วัน' : x.days === 0 ? 'หมดวันนี้' : x.days + ' วัน') + '</b></div>' +
-            '<div class="na"><a href="' + (x.kind === 'car' ? '/plan/cars' : '/plan/people') + '">✏️ ไปแก้</a><button type="button" data-ack="' + i + '">รับทราบ</button></div></div>';
+            '<div class="na"><a href="' + (x.kind === 'car' ? '/plan/cars' : '/plan/people') + '#depotBox">✏️ ไปแก้</a><button type="button" data-ack="' + i + '">รับทราบ</button></div></div>';
         }).join('');
     }
   })();
@@ -560,7 +561,7 @@ def _nav(html: str, request: Request) -> str:
                  + "".join(link(u, t, "menu sub") for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
     menu += _MENU_EXTRA
-    if "plan" in perms and here == "/plan/people":     # แจ้งเตือนบัตร พขร. เฉพาะหน้าคนพร้อมรับงาน
+    if "plan" in perms and here in ("/plan/people", "/plan/cars"):   # แจ้งเตือน: บัตร พขร. (คนพร้อมรับงาน) / ใบผ่านคลังของรถ (รถพร้อมใช้)
         menu += _NOTI_HTML
     side = ('<aside class="side">\n' + menu +
             '  <a class="menu out" href="/logout" title="ออกจากระบบ">🚪<span>ออกจากระบบ</span></a>\n</aside>')
@@ -4318,7 +4319,7 @@ def _ready_sheet(tab: str, need: list, date_iso: str, first_row: int = 0, sid: s
 
 
 # ─── สถานะเข้าคลังแก๊ส (แท็บข้อมูลรถ: คู่คอลัมน์ "คลัง" + "วันหมดอายุ คลัง") ─────────────────
-DEPOT_WARN_DAYS = int(os.environ.get("DEPOT_WARN_DAYS", "2") or 2)    # เตือนล่วงหน้ากี่วันก่อนหมดอายุ
+DEPOT_WARN_DAYS = int(os.environ.get("DEPOT_WARN_DAYS", "3") or 3)    # เตือนล่วงหน้ากี่วันก่อนหมดอายุ
 
 
 def _depot_date(v: str) -> str:
@@ -4429,7 +4430,7 @@ def plan_notify(kind: str = ""):
     items, notes = [], []
     today = datetime.strptime(_today_thai(), "%Y-%m-%d")
     try:
-        d = driver_docs()
+        d = driver_docs() if kind != "car" else {"people": [], "cols": []}
         for pp in d["people"]:
             for c, v in zip(d["cols"], pp["vals"]):
                 if not v[1] or "หมดอายุ" not in c["name"]:
