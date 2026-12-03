@@ -4470,7 +4470,9 @@ def _doc_layout(grid: list) -> dict:
             cols.append({"i": i, "group": grp, "name": name})
     return {"h": h, "name_col": ix["ชื่อ-สกุล"], "cols": cols,
             "st_col": next((i for i, c in enumerate(grid[h]) if norm(c) == "สถานะ"), None),
-            "car_col": next((i for i, c in enumerate(grid[h]) if norm(c) == "ประจำรถ"), None)}
+            "car_col": next((i for i, c in enumerate(grid[h]) if norm(c) == "ประจำรถ"), None),
+            "area_col": next((i for n in ("ประจำพื้นที่", "พื้นที่") for i, c in enumerate(grid[h]) if norm(c) == n), None),
+            "id_col": next((i for n in ("รหัสพนักงาน", "รหัส") for i, c in enumerate(grid[h]) if norm(c) == n), None)}
 
 
 _norm_ws = lambda v: re.sub(r"\s+", " ", str(v or "")).strip()
@@ -4512,7 +4514,9 @@ def driver_docs():
             vals.append([v, lv])
             if v and not d:
                 opts[len(vals) - 1].add(v)
-        people.append({"name": nm, "car": norm(_cell(r, car_col)) if car_col is not None else "", "vals": vals})
+        people.append({"name": nm, "car": norm(_cell(r, car_col)) if car_col is not None else "", "vals": vals,
+                       "area": norm(_cell(r, L["area_col"])) if L["area_col"] is not None else "",
+                       "id": norm(_cell(r, L["id_col"])) if L["id_col"] is not None else ""})
     people.sort(key=lambda x: x["name"])
     return {"cols": [{"group": c["group"], "name": c["name"], "opts": sorted(o)[:30]} for c, o in zip(cols, opts)], "people": people,
             "today": today, "warn_days": DOC_WARN_DAYS, "block": _status_block()}
@@ -9136,11 +9140,11 @@ async function loadDocs(){
   const draw = () => {
     const qq = (box.querySelector('#dcQ').value || '').toLowerCase(), only = box.querySelector('#dcBad').checked;
     const ks = j.cols.map((c, k) => k).filter(k => j.cols[k].group === groups[G]);
-    box.querySelector('thead').innerHTML = '<tr><th class="nm">ชื่อ-สกุล</th><th>ประจำรถ</th>' + ks.map(k => '<th>' + esc(j.cols[k].name) + '</th>').join('') + '</tr>';
-    const list = j.people.filter(p => (!qq || (p.name + ' ' + p.car).toLowerCase().indexOf(qq) >= 0) && (!only || ks.some(k => p.vals[k][1])));
-    box.querySelector('tbody').innerHTML = list.map(p => '<tr><td class="nm"><label><input type="checkbox" class="dcc" value="' + esc(p.name) + '"' + (DC_SEL.has(p.name) ? ' checked' : '') + '> ' + esc(p.name) + '</label></td><td>' + esc(p.car) + '</td>' +
+    box.querySelector('thead').innerHTML = '<tr><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รหัสพนักงาน</th><th>ประจำรถ</th>' + ks.map(k => '<th>' + esc(j.cols[k].name) + '</th>').join('') + '</tr>';
+    const list = j.people.filter(p => (!qq || (p.name + ' ' + p.car + ' ' + (p.area || '') + ' ' + (p.id || '')).toLowerCase().indexOf(qq) >= 0) && (!only || ks.some(k => p.vals[k][1])));
+    box.querySelector('tbody').innerHTML = list.map(p => '<tr><td class="nm"><label><input type="checkbox" class="dcc" value="' + esc(p.name) + '"' + (DC_SEL.has(p.name) ? ' checked' : '') + '> ' + esc(p.name) + '</label></td><td>' + esc(p.area || '–') + '</td><td>' + esc(p.id || '–') + '</td><td>' + esc(p.car) + '</td>' +
       ks.map(k => { const v = p.vals[k]; return '<td data-nm="' + esc(p.name) + '" data-k="' + k + '" class="dp' + (v[1] === 'bad' ? ' expired' : v[1] === 'soon' ? ' soon' : '') + '">' + esc(v[0] || '–') + '</td>'; }).join('') + '</tr>').join('') ||
-      '<tr><td colspan="' + (ks.length + 2) + '" class="mut">ไม่มีรายการ</td></tr>';
+      '<tr><td colspan="' + (ks.length + 4) + '" class="mut">ไม่มีรายการ</td></tr>';
     box.querySelectorAll('[data-g]').forEach(b => b.classList.toggle('pri', +b.dataset.g === G));
     const bb = box.querySelector('#dcBulk'); bb.textContent = '✏️ แก้ที่ติ๊กไว้ (' + DC_SEL.size + ' คน)'; bb.disabled = !DC_SEL.size;
     const CC = [['ok', 'ปกติ', '#3b82f6'], ['soon', 'ใกล้หมด', '#f97316'], ['bad', 'หมดอายุ / ไม่มี / ยังไม่ได้', '#dc2626'], ['emp', 'ว่าง', '#d1d5db']];
@@ -9155,7 +9159,7 @@ async function loadDocs(){
     '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + groups.map((g, i) => { const n = bad(i);
       return '<button type="button" class="dpb" data-g="' + i + '">' + esc(g) + (n ? ' <b style="color:#dc2626">⚠ ' + n + '</b>' : '') + '</button>'; }).join('') + '</div>' +
     '<div class="dch" id="dcChart"></div>' +
-    '<div class="tl"><input id="dcQ" type="search" placeholder="🔍 ค้นชื่อ / เบอร์รถ" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:200px"> ' +
+    '<div class="tl"><input id="dcQ" type="search" placeholder="🔍 ค้นชื่อ / รหัส / พื้นที่ / เบอร์รถ" autocomplete="off" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px;min-width:200px"> ' +
     '<label style="font-size:13px"><input type="checkbox" id="dcBad"> เฉพาะคนที่มีรายการต้องดู</label> ' +
     '<button type="button" class="dpb" id="dcAll">☑ เลือกทุกคนที่เห็น</button> <button type="button" class="dpb" id="dcNone">ล้างที่เลือก</button> <button type="button" class="dpb pri" id="dcBulk"></button></div>' +
     (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
