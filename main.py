@@ -234,7 +234,7 @@ EXTRA_PAGES = {"/plan/people": "plan", "/plan/cars": "plan"}
 # เมนูซ้าย: (หัวกลุ่ม หรือ None = ลิงก์เดี่ยว, [(path, ชื่อ, สิทธิ์)])
 MENU_GROUPS = [
     (None, [("/", "🚛 เช็กรถ", "car")]),
-    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร.", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
+    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
     ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "รายงาน รถพร้อมใช้", "ready")]),
 ]
 ADMIN_MENU = [("/users", "👥 ผู้ใช้")]                 # หน้าของผู้ดูแล (โชว์ในเมนูเฉพาะผู้ดูแล) — /settings เข้าจากลิงก์ในหน้าเดิม
@@ -8775,7 +8775,7 @@ document.addEventListener('change', e => {                // ค้นชื่�
 document.addEventListener('keydown', e => { if(e.key === 'Escape' && document.getElementById('stPop')){ closeStatus(); e.stopImmediatePropagation(); } });
 // ── ดูล่วงหน้า: ตารางรถ/พขร. ที่ไม่พร้อม 14 วันข้างหน้า (กดช่อง = ไปวันนั้นเพื่อจัดรถ/แก้สถานะ) ──
 const TH_DOW = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'];
-function ahTitle(){ return AHONLY ? (AHONLY === 'car' ? '🚛 ข้อมูลรถ' : '👤 ข้อมูลพขร.') : '📅 สถานะรถ / พขร.'; }
+function ahTitle(){ return AHONLY ? (AHONLY === 'car' ? '🚛 ข้อมูลรถ' : '👤 ข้อมูลพขร') : '📅 สถานะรถ / พขร.'; }
 function closeAhead(){ const p = document.getElementById('ahPop'); if(p) p.remove(); }
 let AH = null, AH_ALL = true, AH_Q = '';               // ข้อมูลล่วงหน้าที่โหลดไว้ · แสดงทุกคัน/ทุกคน · คำค้น
 let AH_SORT = 'car', AH_DIR = 1;                       // เรียงตาม: car = เบอร์รถ · name = ชื่อ · 1 = น้อย→มาก
@@ -9126,7 +9126,7 @@ document.addEventListener('keydown', e => { if(e.key === 'Escape' && !document.g
 const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพร้อมรับงาน / รถพร้อมใช้: ตารางสถานะเต็มหน้า ไม่มีปุ่มปิด
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
-  document.title = (AHONLY === 'car' ? 'ข้อมูลรถ' : 'ข้อมูลพขร.') + ' — Gasbulk Track PTGLG';
+  document.title = (AHONLY === 'car' ? 'ข้อมูลรถ' : 'ข้อมูลพขร') + ' — Gasbulk Track PTGLG';
   (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
 }, 0);
 async function loadDocs(){
@@ -9156,7 +9156,7 @@ async function loadDocs(){
         CC.filter(x => c[x[0]]).map(x => '<i style="width:' + (c[x[0]] / tot * 100) + '%;background:' + x[2] + (x[0] === 'emp' ? ';color:#374151' : '') + '" data-tip="' + esc(j.cols[k].name + ' · ' + x[1] + ' ' + c[x[0]] + ' คน') + '">' + c[x[0]] + '</i>').join('') + '</span></div>'; }).join('') +
       '<div class="dlg">' + CC.map(x => '<span><b style="background:' + x[2] + '"></b>' + x[1] + '</span>').join('') + '</div>';
   };
-  box.innerHTML = '<div class="bx"><div class="hd"><span>🪪 ข้อมูลพขร.</span></div>' +
+  box.innerHTML = '<div class="bx"><div class="hd"><span>🪪 ข้อมูลพขร</span></div>' +
     '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + groups.map((g, i) => { const n = bad(i);
       return '<button type="button" class="dpb" data-g="' + i + '">' + esc(g) + (n ? ' <b style="color:#dc2626">⚠ ' + n + '</b>' : '') + '</button>'; }).join('') + '</div>' +
     '<div class="dch" id="dcChart"></div>' +
