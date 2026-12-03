@@ -8193,6 +8193,7 @@ PLAN_HTML = """<!doctype html>
   tbody tr:hover td{background:var(--tr-bg)}
   tr.cx td{background:var(--late-bg) !important;color:var(--late)}
   tr.cx td.cust{text-decoration:line-through}
+  tr.stx td{background:#fef9c3 !important;color:#854d0e}   /* โหลดเก็บ = รถมีงาน → เหลือง ไม่ขีดฆ่า */
   /* ตรึงคอลัมน์ "แถว" กับ "เลข JOB" ไว้ซ้าย เลื่อนขวาแล้วยังรู้ว่าเป็นงานไหน */
   th.sk,td.sk{position:sticky;background:var(--card);z-index:1}
   thead th.sk{z-index:3}
@@ -8536,7 +8537,7 @@ PLAN_HTML = """<!doctype html>
       <tbody id="rows"></tbody>
     </table></div>
   </div>
-  <p class="mut" style="font-size:13px">ข้อมูลจากชีต "แผนงาน Gasbulk" คอลัมน์ A–Z (อ่านอย่างเดียว) &middot; สีแดง = ยกเลิก/โหลดเก็บ &middot;
+  <p class="mut" style="font-size:13px">ข้อมูลจากชีต "แผนงาน Gasbulk" คอลัมน์ A–Z (อ่านอย่างเดียว) &middot; สีแดง = ยกเลิก &middot; สีเหลือง = โหลดเก็บ &middot;
     สัญลักษณ์ที่ช่องแถว: <span class="tag add">➕ เพิ่ม</span>งานที่เพิ่มเข้าวันนี้ทีหลัง (ทุกคนเห็น) &middot;
     <span class="tag">ใหม่</span>ขึ้นมาหลังจากครั้งก่อนที่คุณเปิดดู &middot; <span class="tag">แก้</span>มีช่องที่เปลี่ยน (เฉพาะเครื่องนี้)</p>
 </main>
@@ -9500,7 +9501,7 @@ function render(){
     shown.map(i => '<th data-c="' + i + '"' + (i === 1 ? ' class="sk sk2"' : '') + '><small>' + DATA.headers[i].col +
       '</small>' + esc(DATA.headers[i].name) + '</th>').join('') + '</tr>';
   document.getElementById('rows').innerHTML = rows.length
-    ? rows.map(x => '<tr class="' + (x.cancelled ? 'cx ' : '') + (x.chg ? 'chg' : '') + '"><td class="sk sk1 rn">' +
+    ? rows.map(x => '<tr class="' + (x.stored ? 'stx ' : x.cancelled ? 'cx ' : '') + (x.chg ? 'chg' : '') + '"><td class="sk sk1 rn">' +
         x.row + addedTag(x) + cancelBtn(x) + (x.chg ? '<br><span class="tag" title="' + (x.chg.type === 'new' ? 'ใหม่ = เพิ่งขึ้นมาหลังจากครั้งก่อนที่คุณเปิดดู (ในเครื่องนี้)' : 'แก้ = มีช่องที่เปลี่ยนหลังจากครั้งก่อนที่คุณเปิดดู') + '">' + (x.chg.type === 'new' ? 'ใหม่' : 'แก้') + '</span>' : '') + '</td>' +
         shown.map(i => tdHtml(x, i)).join('') + '</tr>').join('')
     : '<tr><td colspan="30" class="empty">ไม่มีแผนงานของวันที่เลือก</td></tr>';
@@ -9854,7 +9855,7 @@ function repaintRow(x){                 // วาดซ้ำเฉพาะแ�
   const first = document.querySelector('td[data-r="' + x.row + '"]');
   if(!first) return;
   const tr = first.parentElement;
-  tr.className = (x.cancelled ? 'cx ' : '') + (x.chg ? 'chg' : '');
+  tr.className = (x.stored ? 'stx ' : x.cancelled ? 'cx ' : '') + (x.chg ? 'chg' : '');
   tr.querySelectorAll('td[data-c]').forEach(td => {
     if(td.querySelector('input,select')) return;
     const tmp = document.createElement('tbody');
