@@ -4626,6 +4626,196 @@ def driver_docs_edit(p: DocEdit):
     return {"ok": True, "cells": len(data), "conflicts": conflicts}
 
 
+# ─── ชั่วโมงขับ / ชั่วโมงทำงาน พขร. ───────────────────────────────────────────
+# อ่าน: ไฟล์ Master PTGL_Last_location แท็บ “ช่วงเวลาขับ” (Apps Script ของทีม GPS เขียนทุก 5 นาที — ชุดเดียวกับหน้าชั่วโมงขับใน gpszaa)
+#   A วันที่ d/m/Y · B ค่ารูดบัตร · C ทะเบียน · G สถานะ · I เริ่ม (ms) · J ขยับล่าสุด (ms) · K นาทีขับ · M ชื่อไทย
+# เขียน: ไฟล์ข้อมูลรถ+พขร แท็บที่ผู้ใช้เตรียมไว้ (gid DRV_HOURS_GID) — 1 แถวต่อคน · 1 คอลัมน์ต่อวัน · ช่อง = “ชม.ขับ/ชม.ทำงาน”
+DRV_HOURS_SRC = os.environ.get("DRV_HOURS_SRC", "1FIXB3TT3b68ho2pc0lrYi4IOuXmCw4_BBDot2kp-XC4")
+DRV_HOURS_SRC_TAB = "ช่วงเวลาขับ"
+DRV_HOURS_GID = int(os.environ.get("DRV_HOURS_GID", "1491333531") or 1491333531)
+DRV_HOURS_HEAD = "ชื่อ-สกุล (ช่อง = ชม.ขับ/ชม.ทำงาน)"
+DRV_YARD_TAB = "เข้าออกลาน"     # สคริปต์ชั่วโมงขับ (gpszaa/apps-script/driver-hours.gs) จดตอนรถ ออก/เข้า ลานบางปะกง·ศรีราชา
+
+
+def _hm(mins) -> str:
+    m = int(round(mins or 0))
+    return f"{m // 60}:{m % 60:02d}"
+
+
+def _drive_hours(date_iso: str) -> dict:
+    """ชั่วโมงขับ (รถวิ่งจริง) + ชั่วโมงทำงาน (ขับครั้งแรก → ครั้งสุดท้ายของวัน) ต่อคน ของวันนั้น"""
+    try:
+        rows = _fetch_sheet(DRV_HOURS_SRC, DRV_HOURS_SRC_TAB)
+    except Exception as e:
+        raise HTTPException(502, "อ่านไฟล์ชั่วโมงขับ (Master PTGL_Last_location แท็บ ช่วงเวลาขับ) ไม่ได้ — "
+                                 "ต้องแชร์ไฟล์นั้นให้บัญชีระบบของเว็บเป็นผู้มีสิทธิ์อ่าน (" + type(e).__name__ + ")")
+    def dkey(v):
+        m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", str(v or ""))
+        return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}" if m else ""
+    days, by = set(), {}
+    for r in rows[1:]:
+        d = dkey(_cell(r, 0))
+        if d:
+            days.add(d)
+        if d != date_iso:
+            continue
+        card = _norm_ws(_cell(r, 1))
+        if not card:
+            continue
+        nocard = "ไม่แสดงตัวตน" in card
+        plate = _norm_ws(_cell(r, 2))
+        nm = _norm_ws(_cell(r, 12))
+        key = "nocard:" + plate if nocard else card
+        x = by.setdefault(key, {"name": "", "card": "" if nocard else card, "nocard": nocard, "plates": [], "drive": 0.0, "s0": 0, "s1": 0, "open": False})
+        if nm and not nm.startswith("#") and not nocard:
+            x["name"] = nm
+        if plate and plate not in x["plates"]:
+            x["plates"].append(plate)
+        try:
+            x["drive"] += float(_cell(r, 10) or 0)
+            s0, s1 = float(_cell(r, 8) or 0), float(_cell(r, 9) or 0)
+        except ValueError:
+            continue
+        if s0:
+            x["s0"] = min(x["s0"] or s0, s0)
+        if s1:
+            x["s1"] = max(x["s1"], s1)
+        if _norm_ws(_cell(r, 6)) == "กำลังขับ":
+            x["open"] = True
+    th = lambda ms: (datetime.utcfromtimestamp(ms / 1000) + timedelta(hours=7)).strftime("%H:%M") if ms else ""
+    out = []
+    for k, x in by.items():
+        work = (x["s1"] - x["s0"]) / 60000 if x["s0"] and x["s1"] > x["s0"] else x["drive"]
+        out.append({"name": "ไม่แสดงตัวตน (" + ", ".join(x["plates"]) + ")" if x["nocard"] else (x["name"] or x["card"]),
+                    "card": x["card"], "nocard": x["nocard"], "plates": x["plates"], "drive": round(x["drive"]), "work": round(work),
+                    "drive_s": _hm(x["drive"]), "work_s": _hm(work), "start": th(x["s0"]), "end": th(x["s1"]), "open": x["open"]})
+    try:
+        area = {_norm_ws(pp["name"]): pp.get("area", "") for pp in driver_docs()["people"]}
+    except Exception:
+        area = {}
+    for y in out:
+        y["area"] = area.get(_norm_ws(y["name"]), "")
+    # ชั่วโมงทำงาน (กฎผู้ใช้ 2026-12-04): พขร. ประจำบางปะกง/ศรีราชา = ออกลานประจำ → กลับเข้าลานเดิม
+    # ไม่ได้เข้า/ออกลานวันนั้น = นับช่วงที่บัตรอยู่บนรถ (ขับครั้งแรก → ครั้งสุดท้าย) แบบเดิม
+    try:
+        ev = _fetch_sheet(DRV_HOURS_SRC, DRV_YARD_TAB)[1:]
+        yard_ok = True
+    except Exception:
+        ev, yard_ok = [], False
+    evs = []
+    for r in ev:
+        if dkey(_cell(r, 0)) != date_iso:
+            continue
+        try:
+            evs.append((float(_cell(r, 6) or 0), _norm_ws(_cell(r, 2)), _norm_ws(_cell(r, 3)), _norm_ws(_cell(r, 4))))
+        except ValueError:
+            pass
+    evs.sort()
+    th2 = lambda ms: (datetime.utcfromtimestamp(ms / 1000) + timedelta(hours=7)).strftime("%H:%M")
+    for y in out:
+        y["how"] = "บัตร"
+        if y["nocard"] or y["area"] not in ("บางปะกง", "ศรีราชา"):
+            continue
+        mine = [e for e in evs if e[1] in y["plates"] and e[2] == y["area"]]
+        t0 = next((e[0] for e in mine if e[3] == "ออก"), None)
+        if t0 is None:
+            continue
+        t1 = next((e[0] for e in mine if e[3] == "เข้า" and e[0] > t0), None)
+        end = t1 or (time() * 1000 if date_iso == _today_thai() else None)
+        if not end:
+            continue
+        y["work"] = round((end - t0) / 60000)
+        y["work_s"] = _hm(y["work"])
+        y["start"], y["end"] = th2(t0), (th2(t1) if t1 else "ยังไม่กลับ")
+        y["how"] = "ลาน " + y["area"]
+    out.sort(key=lambda y: (y["nocard"], -y["drive"]))
+    return {"date": date_iso, "days": sorted(days, reverse=True), "people": out, "yard_ok": yard_ok}
+
+
+@app.get("/api/plan/drive-hours", include_in_schema=False)
+def plan_drive_hours(date: str = ""):
+    d = date if re.match(r"^\d{4}-\d{2}-\d{2}$", date or "") else _today_thai()
+    j = _drive_hours(d)
+    j["block"] = _status_block()
+    return j
+
+
+class DriveHoursSave(BaseModel):
+    date: str
+    by: str = ""
+
+
+@app.post("/api/plan/drive-hours", include_in_schema=False)
+def plan_drive_hours_save(p: DriveHoursSave):
+    """ลงชั่วโมงขับของวันนั้นในแท็บที่เตรียมไว้ (gid DRV_HOURS_GID) ไฟล์ข้อมูลรถ+พขร — เขียนเฉพาะคอลัมน์ของวันนั้น · คนใหม่ต่อท้าย"""
+    block = _status_block()
+    if block:
+        raise HTTPException(403, block)
+    if not p.by.strip():
+        raise HTTPException(400, "ใส่ชื่อผู้บันทึกก่อน")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", p.date or ""):
+        raise HTTPException(400, "วันที่ไม่ถูกต้อง")
+    people = [x for x in _drive_hours(p.date)["people"] if not x["nocard"]]
+    if not people:
+        raise HTTPException(404, "วันนั้นไม่มีข้อมูลชั่วโมงขับ")
+    head_day = f"{p.date[8:10]}/{p.date[5:7]}/{p.date[:4]}"
+    try:
+        sh = _status_file()
+        ws = sh.get_worksheet_by_id(DRV_HOURS_GID)
+        grid = gspread.utils.fill_gaps(ws.get_all_values() or [[]])
+    except gspread.exceptions.WorksheetNotFound:
+        raise HTTPException(404, "ไม่พบแท็บที่เตรียมไว้ (gid " + str(DRV_HOURS_GID) + ") ในไฟล์ข้อมูลรถ+พขร")
+    except gspread.exceptions.APIError as e:
+        raise HTTPException(*_quota_msg(e))
+    except Exception as e:
+        raise HTTPException(502, f"อ่านแท็บชั่วโมงขับไม่ได้ — {type(e).__name__}")
+    if not grid:
+        grid = [[]]
+    head = list(grid[0])
+    if any(_norm_ws(v) for v in head) and _norm_ws(_cell(head, 0)) != DRV_HOURS_HEAD:
+        raise HTTPException(409, f"แท็บ “{ws.title}” มีข้อมูลอื่นอยู่แล้ว (A1 = “{_cell(head, 0)}”) — ไม่เขียนทับ")
+    data = []
+    qt = "'" + ws.title.replace("'", "''") + "'"
+    if not _norm_ws(_cell(head, 0)):
+        head = [DRV_HOURS_HEAD, "ประจำพื้นที่"] + head[2:]
+        data.append({"range": qt + "!A1:B1", "values": [[DRV_HOURS_HEAD, "ประจำพื้นที่"]]})
+    col = next((i for i, v in enumerate(head) if i > 1 and _norm_ws(v) == head_day), None)
+    if col is None:
+        col = max(2, len([v for v in head if _norm_ws(v)]))
+        while col < len(head) and _norm_ws(head[col]):
+            col += 1
+        data.append({"range": qt + "!" + gspread.utils.rowcol_to_a1(1, col + 1), "values": [[head_day]]})
+    rows = {_norm_ws(_cell(r, 0)): n for n, r in enumerate(grid[1:], start=2) if _norm_ws(_cell(r, 0))}
+    nxt = max([1] + list(rows.values())) + 1
+    for x in people:
+        n = rows.get(_norm_ws(x["name"]))
+        if not n:
+            n = rows[_norm_ws(x["name"])] = nxt
+            nxt += 1
+            data.append({"range": qt + "!A" + str(n), "values": [[x["name"]]]})
+        if x.get("area"):
+            data.append({"range": qt + "!B" + str(n), "values": [[x["area"]]]})
+        data.append({"range": qt + "!" + gspread.utils.rowcol_to_a1(n, col + 1), "values": [[x["drive_s"] + "/" + x["work_s"]]]})
+    try:
+        need_r, need_c = nxt - 1, col + 1
+        if ws.row_count < need_r:
+            ws.add_rows(need_r - ws.row_count + 20)
+        if ws.col_count < need_c:
+            ws.add_cols(need_c - ws.col_count + 10)
+        sh.values_batch_update({"valueInputOption": "RAW", "data": data})
+    except gspread.exceptions.APIError as e:
+        raise HTTPException(*_quota_msg(e))
+    except Exception as e:
+        raise HTTPException(502, f"เขียนไม่ได้ — {type(e).__name__}")
+    try:
+        sh.values_append(f"'{STATUS_LOG_TAB}'!A1", {"valueInputOption": "RAW"}, {"values": [[
+            _thai_now().strftime("%Y-%m-%d %H:%M:%S"), p.by.strip()[:40], ws.title, f"{len(people)} คน", head_day,
+            gspread.utils.rowcol_to_a1(1, col + 1), "", "ลงชั่วโมงขับ/ทำงาน"]]})
+    except Exception:
+        pass
+    return {"ok": True, "tab": ws.title, "people": len(people), "col": gspread.utils.rowcol_to_a1(1, col + 1)[:-1]}
+
+
 CAR_INFO_COLS = [c.strip() for c in os.environ.get("CAR_INFO_COLS", "ทะเบียนรถ,ประเภทรถ,น้ำหนัก,น้ำหนักรถเบา,ขนาดสายแก๊ส,Meter,สถานะรถ").split(",") if c.strip()]
 
 
@@ -9127,8 +9317,51 @@ const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพ
 if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'ข้อมูลรถ' : 'ข้อมูลพขร') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs().then(() => loadHours()); });
 }, 0);
+async function loadHours(d, go){
+  let box = document.getElementById('hrsBox');
+  if(!box){ box = document.createElement('div'); box.id = 'hrsBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
+  d = d || (box.dataset.d || todayISO()); box.dataset.d = d;
+  if(!go){                     // ไม่ดึงเองตอนเปิดหน้า — กดปุ่มคำนวณก่อน (ประหยัดโควตา)
+    box.innerHTML = '<div class="bx"><div class="hd"><span>⏱ ชั่วโมงขับ / ชั่วโมงทำงาน</span></div><div class="tl">' +
+      '<input type="date" id="hrsD0" value="' + esc(d) + '" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px"> ' +
+      '<button type="button" class="dpb pri" id="hrsGo">🔄 คำนวณชั่วโมง</button></div></div>';
+    box.querySelector('#hrsD0').onchange = e => { box.dataset.d = e.target.value; };
+    box.querySelector('#hrsGo').onclick = () => loadHours(box.dataset.d, true);
+    return;
+  }
+  box.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังคำนวณชั่วโมงขับ…</p></div>';
+  let j; try{ const r = await fetch('/api/plan/drive-hours?date=' + d); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
+  catch(e){ box.innerHTML = '<div class="bx"><div class="hd"><span>⏱ ชั่วโมงขับ / ชั่วโมงทำงาน</span></div><p style="color:#b91c1c">' + esc(e.message) + '</p></div>'; return; }
+  const red = m => m > 720 ? ' style="color:#b91c1c;font-weight:700"' : '';
+  const AR = box.dataset.ar || '', areas = [...new Set(j.people.map(x => x.area).filter(Boolean))].sort();
+  const list = j.people.filter(x => !AR || x.area === AR);
+  box.innerHTML = '<div class="bx"><div class="hd"><span>⏱ ชั่วโมงขับ / ชั่วโมงทำงาน</span></div>' +
+    '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + [''].concat(areas).map(a => '<button type="button" class="dpb' + (a === AR ? ' pri' : '') + '" data-ar="' + esc(a) + '">' +
+      esc(a || 'ทุกพื้นที่') + ' <small>(' + j.people.filter(x => !x.nocard && (!a || x.area === a)).length + ')</small></button>').join('') + '</div>' +
+    '<div class="tl"><input type="date" id="hrsD" value="' + esc(j.date) + '" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px"> ' +
+    '<span class="mut">' + list.filter(x => !x.nocard).length + ' คน</span> ' +
+    '<button type="button" class="dpb pri" id="hrsSave"' + (j.block || !list.length ? ' disabled' : '') + '>💾 ลงชีตวันนี้ (คอลัมน์ ' + esc(j.date.slice(8, 10) + '/' + j.date.slice(5, 7)) + ')</button></div>' +
+    (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
+    '<div class="tw"><table><thead><tr><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รถ</th><th>ชั่วโมงขับ</th><th>ชั่วโมงทำงาน</th><th>เริ่ม</th><th>เลิก</th><th>นับจาก</th></tr></thead><tbody>' +
+    (list.map(x => '<tr' + (x.nocard ? ' class="mut"' : '') + '><td class="nm">' + esc(x.name) + (x.open ? ' <small style="color:#16a34a">● กำลังขับ</small>' : '') + '</td><td>' + esc(x.area || '–') + '</td><td>' + esc(x.plates.join(', ')) + '</td>' +
+      '<td' + red(x.drive) + '><b>' + esc(x.drive_s) + '</b></td><td' + red(x.work) + '>' + esc(x.work_s) + '</td><td>' + esc(x.start) + '</td><td>' + esc(x.end) + '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
+      '<tr><td colspan="8" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
+    '</tbody></table></div>' +
+    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · วันไหนไม่ได้เข้า/ออกลาน = นับช่วงบัตรอยู่บนรถ (ขับครั้งแรก → ครั้งสุดท้าย)' + (j.yard_ok ? '' : ' · ⚠ ยังไม่มีแท็บ เข้าออกลาน ในไฟล์ Master — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
+  box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
+  box.querySelectorAll('[data-ar]').forEach(b => b.onclick = () => { box.dataset.ar = b.dataset.ar; loadHours(j.date, true); });
+  box.querySelector('#hrsSave').onclick = async ev => {
+    let by = ahByName(); if(!by){ by = (prompt('ชื่อผู้บันทึก') || '').trim(); if(!by) return; try{ localStorage.setItem('gb_plan_editor', by); }catch(e){} }
+    ev.target.disabled = true; ev.target.textContent = '⏳ กำลังลงชีต…';
+    try{ const r = await fetch('/api/plan/drive-hours', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({date: j.date, by: by})});
+      const k = await r.json(); if(!r.ok) throw new Error(k.detail || r.status);
+      toast('ลงชั่วโมงขับ ' + k.people + ' คน ในแท็บ “' + k.tab + '” คอลัมน์ ' + k.col + ' แล้ว ✓', false); }
+    catch(e){ toast('ลงชีตไม่ได้ — ' + e.message, true); }
+    ev.target.disabled = false; ev.target.textContent = '💾 ลงชีตวันนี้';
+  };
+}
 async function loadDocs(){
   let box = document.getElementById('depotBox');
   if(!box){ box = document.createElement('div'); box.id = 'depotBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
