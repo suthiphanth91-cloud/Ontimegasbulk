@@ -4751,7 +4751,7 @@ def _drive_hours(date_iso: str) -> dict:
             work += (end - r["t0"]) / 60000
             drive += drive_in(r["t0"], end)
         last = mine[-1]
-        out.append({"name": pp["name"], "card": card, "nocard": False, "area": area,
+        out.append({"name": pp["name"], "card": card, "nocard": False, "area": area, "day": thd(mine[0]["t0"]).strftime("%d/%m/%Y"),
                     "plates": sorted({y[3] for y in st if any(y[1] > r["t0"] and y[0] < (r["t1"] or now_ms) for r in mine)}),
                     "drive": round(drive), "work": round(work), "drive_s": _hm(drive), "work_s": _hm(work),
                     "start": when(mine[0]["t0"]), "end": when(last["t1"]) if last["t1"] else ("ยังไม่กลับ" if last["how"] != "บัตร" else "กำลังขับ"),
@@ -9369,13 +9369,13 @@ async function loadHours(d, go){
     '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + [''].concat(areas).map(a => '<button type="button" class="dpb' + (a === AR ? ' pri' : '') + '" data-ar="' + esc(a) + '">' +
       esc(a || 'ทุกพื้นที่') + ' <small>(' + j.people.filter(x => !x.nocard && (!a || x.area === a)).length + ')</small></button>').join('') + '</div>' +
     '<div class="tl"><input type="date" id="hrsD" value="' + esc(j.date) + '" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px"> ' +
-    '<span class="mut">' + list.filter(x => !x.nocard).length + ' คน</span> ' +
+    '<b>' + esc(['อาทิตย์','จันทร์','อังคาร','พุธ','พฤหัสบดี','ศุกร์','เสาร์'][new Date(j.date + 'T12:00:00').getDay()] + ' ' + j.date.slice(8, 10) + '/' + j.date.slice(5, 7) + '/' + j.date.slice(0, 4)) + '</b> <span class="mut">' + list.filter(x => !x.nocard).length + ' คน</span> ' +
     '<button type="button" class="dpb pri" id="hrsSave"' + (j.block || !list.length ? ' disabled' : '') + '>💾 ลงชีตวันนี้ (คอลัมน์ ' + esc(j.date.slice(8, 10) + '/' + j.date.slice(5, 7)) + ')</button></div>' +
     (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
-    '<div class="tw"><table><thead><tr><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รถ</th><th>ชั่วโมงขับ</th><th>ชั่วโมงทำงาน</th><th>เริ่ม</th><th>เลิก</th><th>นับจาก</th></tr></thead><tbody>' +
-    (list.map(x => '<tr' + (x.nocard ? ' class="mut"' : '') + '><td class="nm">' + esc(x.name) + (x.open ? ' <small style="color:#16a34a">● กำลังขับ</small>' : '') + '</td><td>' + esc(x.area || '–') + '</td><td>' + esc(x.plates.join(', ')) + '</td>' +
+    '<div class="tw"><table><thead><tr><th>วันที่</th><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รถ</th><th>ชั่วโมงขับ</th><th>ชั่วโมงทำงาน</th><th>เริ่ม</th><th>เลิก</th><th>นับจาก</th></tr></thead><tbody>' +
+    (list.map(x => '<tr' + (x.nocard ? ' class="mut"' : '') + '><td>' + esc(x.day || '') + '</td><td class="nm">' + esc(x.name) + (x.open ? ' <small style="color:#16a34a">● กำลังขับ</small>' : '') + '</td><td>' + esc(x.area || '–') + '</td><td>' + esc(x.plates.join(', ')) + '</td>' +
       '<td' + red(x.drive) + '><b>' + esc(x.drive_s) + '</b></td><td' + red(x.work) + '>' + esc(x.work_s) + '</td><td>' + esc(x.start) + '</td><td>' + esc(x.end) + '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
-      '<tr><td colspan="8" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
+      '<tr><td colspan="9" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
     '</tbody></table></div>' +
     '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังไม่มีแท็บ เข้าออกลาน ในไฟล์ Master — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
   box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
