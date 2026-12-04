@@ -3630,7 +3630,7 @@ class PresenceIn(BaseModel):
 
 
 _presence: dict = {}
-PRESENCE_TTL = 20        # วินาที — ไม่ส่งสัญญาณเกินนี้ถือว่าออกไปแล้ว
+PRESENCE_TTL = 50        # วินาที — ไม่ส่งสัญญาณเกินนี้ถือว่าออกไปแล้ว (หน้าเว็บส่งทุก 20 วิ)
 
 
 @app.post("/api/plan/presence", include_in_schema=False)
@@ -9700,9 +9700,14 @@ async function loadWho(){
 }
 
 // ── รีเฟรชอัตโนมัติ: เพื่อนแก้อะไรไป หน้าเว็บบอกเอง (ไม่ต้องกดรีเฟรช) ──
-const AUTO = {ms: 15000, last: 0};
+const AUTO = {ms: 30000, last: 0};           // ดึงข้อมูลใหม่ทุก 30 วิ (เดิม 15) — ประหยัดโควตา Vercel ฟรี
+// ไม่มีคนขยับเมาส์/พิมพ์เกิน 10 นาที = ถือว่าเปิดทิ้งไว้ → หยุดดึงข้อมูล/ส่งสัญญาณ จนกว่าจะกลับมาใช้
+let LAST_ACT = Date.now();
+['mousemove', 'keydown', 'click', 'scroll', 'touchstart'].forEach(ev => document.addEventListener(ev, () => {
+  const idle = Date.now() - LAST_ACT > 600000; LAST_ACT = Date.now(); if(idle) autoTick(); }, {passive: true, capture: true}));
+const isIdle = () => Date.now() - LAST_ACT > 600000;
 async function autoTick(){
-  if(document.hidden || SAVEQ.length || SAVING || !DATA) return;                        // ซ่อนแท็บ/มีคิวค้าง = ข้าม
+  if(document.hidden || isIdle() || SAVEQ.length || SAVING || !DATA) return;                        // ซ่อนแท็บ/มีคิวค้าง = ข้าม
   if(document.querySelector('#rows input, #rows select')) return;                       // กำลังพิมพ์อยู่ = ไม่รบกวน
   if(!document.getElementById('impBack').hidden) return;                                // เปิดหน้าต่างนำเข้าอยู่ = ข้าม
   const before = changedCount();
@@ -10205,7 +10210,7 @@ function paintPresence(){
 const _renderBase = render;
 render = function(){ _renderBase(); paintPresence(); };
 async function beat(){                   // ส่งสัญญาณ + รับรายชื่อคนอื่น (ไม่ยิง Google)
-  if(document.hidden || !DATA) return;
+  if(document.hidden || isIdle() || !DATA) return;
   let name = '';
   try{ name = EDITING ? (localStorage.getItem('gb_plan_editor') || '') : ''; }catch(e){}
   try{
@@ -10214,7 +10219,7 @@ async function beat(){                   // ส่งสัญญาณ + รั
     if(r.ok){ PRES = (await r.json()).others || []; paintPresence(); }
   }catch(e){}
 }
-setInterval(beat, 7000);
+setInterval(beat, 20000);                // ทุก 20 วิ (เดิม 7)
 setTimeout(beat, 1500);
 
 document.getElementById('rows').addEventListener('click', e => {
