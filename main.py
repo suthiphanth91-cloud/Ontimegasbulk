@@ -3630,7 +3630,7 @@ class PresenceIn(BaseModel):
 
 
 _presence: dict = {}
-PRESENCE_TTL = 50        # วินาที — ไม่ส่งสัญญาณเกินนี้ถือว่าออกไปแล้ว (หน้าเว็บส่งทุก 20 วิ)
+PRESENCE_TTL = 75        # วินาที — ไม่ส่งสัญญาณเกินนี้ถือว่าออกไปแล้ว (หน้าเว็บส่งทุก 30 วิ)
 
 
 @app.post("/api/plan/presence", include_in_schema=False)
@@ -9700,7 +9700,7 @@ async function loadWho(){
 }
 
 // ── รีเฟรชอัตโนมัติ: เพื่อนแก้อะไรไป หน้าเว็บบอกเอง (ไม่ต้องกดรีเฟรช) ──
-const AUTO = {ms: 30000, last: 0};           // ดึงข้อมูลใหม่ทุก 30 วิ (เดิม 15) — ประหยัดโควตา Vercel ฟรี
+const AUTO = {ms: 60000, last: 0};           // ดึงข้อมูลใหม่ทุก 1 นาที (เดิม 15 วิ) — ประหยัดโควตา Vercel ฟรี
 // ไม่มีคนขยับเมาส์/พิมพ์เกิน 10 นาที = ถือว่าเปิดทิ้งไว้ → หยุดดึงข้อมูล/ส่งสัญญาณ จนกว่าจะกลับมาใช้
 let LAST_ACT = Date.now();
 ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'].forEach(ev => document.addEventListener(ev, () => {
@@ -10219,7 +10219,7 @@ async function beat(){                   // ส่งสัญญาณ + รั
     if(r.ok){ PRES = (await r.json()).others || []; paintPresence(); }
   }catch(e){}
 }
-setInterval(beat, 20000);                // ทุก 20 วิ (เดิม 7)
+setInterval(beat, 30000);                // ทุก 30 วิ (เดิม 7)
 setTimeout(beat, 1500);
 
 document.getElementById('rows').addEventListener('click', e => {
