@@ -4642,8 +4642,13 @@ def _hm(mins) -> str:
     return f"{m // 60}:{m % 60:02d}"
 
 
+DRV_ROUND_GAP = 8 * 60      # นาที — บัตรหายจากรถนานกว่านี้ = จบรอบ (ใช้ตอนไม่มีข้อมูลเข้า/ออกลาน · ตามหน้าชั่วโมงขับของ gpszaa)
+
+
 def _drive_hours(date_iso: str) -> dict:
-    """ชั่วโมงขับ (รถวิ่งจริง) + ชั่วโมงทำงาน (ขับครั้งแรก → ครั้งสุดท้ายของวัน) ต่อคน ของวันนั้น"""
+    """ชั่วโมงขับ + ชั่วโมงทำงาน ต่อคน นับเป็น “รอบ” ไม่ตัดเที่ยงคืน (ผู้ใช้ 2026-12-04)
+    รอบ = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · ไม่มีเข้า/ออกลาน = ช่วงที่บัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)
+    วันที่ที่เลือก = รอบที่ “เริ่ม” ในวันนั้น · ชั่วโมงขับ = เวลารถวิ่งจริงในรอบนั้น"""
     try:
         rows = _fetch_sheet(DRV_HOURS_SRC, DRV_HOURS_SRC_TAB)
     except Exception as e:
@@ -4652,83 +4657,106 @@ def _drive_hours(date_iso: str) -> dict:
     def dkey(v):
         m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", str(v or ""))
         return f"{m.group(3)}-{int(m.group(2)):02d}-{int(m.group(1)):02d}" if m else ""
-    days, by = set(), {}
+    thd = lambda ms: datetime.utcfromtimestamp(ms / 1000) + timedelta(hours=7)
+    day_of = lambda ms: thd(ms).strftime("%Y-%m-%d")
+    def when(ms):                                     # วันเดียวกับที่เลือก = HH:MM · ข้ามวัน = dd/mm HH:MM
+        t = thd(ms)
+        return t.strftime("%H:%M") if t.strftime("%Y-%m-%d") == date_iso else t.strftime("%d/%m %H:%M")
+    nmk = lambda v: re.sub(r"^(นางสาว|นาย|นาง|น\.ส\.|ว่าที่\s*ร\.?ต\.?)\s*", "", _norm_ws(v)).replace(" ", "")
+    try:
+        docs = {nmk(pp["name"]): pp for pp in driver_docs()["people"]}
+    except Exception:
+        docs = {}
+
+    # ช่วงขับทั้งหมด (แท็บเก็บ 7 วัน) ของคนที่อยู่ในแท็บข้อมูลพขร. — ผู้ใช้: เอาเฉพาะคนในแท็บนั้น
+    days, cards = set(), {}
     for r in rows[1:]:
         d = dkey(_cell(r, 0))
         if d:
             days.add(d)
-        if d != date_iso:
-            continue
         card = _norm_ws(_cell(r, 1))
-        if not card:
+        if not card or "ไม่แสดงตัวตน" in card:
             continue
-        nocard = "ไม่แสดงตัวตน" in card
-        plate = _norm_ws(_cell(r, 2))
-        nm = _norm_ws(_cell(r, 12))
-        key = "nocard:" + plate if nocard else card
-        x = by.setdefault(key, {"name": "", "card": "" if nocard else card, "nocard": nocard, "plates": [], "drive": 0.0, "s0": 0, "s1": 0, "open": False})
-        if nm and not nm.startswith("#") and not nocard:
-            x["name"] = nm
-        if plate and plate not in x["plates"]:
-            x["plates"].append(plate)
+        pp = docs.get(nmk(_cell(r, 12)))
+        if not pp:
+            continue
         try:
-            x["drive"] += float(_cell(r, 10) or 0)
-            s0, s1 = float(_cell(r, 8) or 0), float(_cell(r, 9) or 0)
+            s0, s1, mins = float(_cell(r, 8) or 0), float(_cell(r, 9) or 0), float(_cell(r, 10) or 0)
         except ValueError:
             continue
-        if s0:
-            x["s0"] = min(x["s0"] or s0, s0)
-        if s1:
-            x["s1"] = max(x["s1"], s1)
-        if _norm_ws(_cell(r, 6)) == "กำลังขับ":
-            x["open"] = True
-    th = lambda ms: (datetime.utcfromtimestamp(ms / 1000) + timedelta(hours=7)).strftime("%H:%M") if ms else ""
-    out = []
-    for k, x in by.items():
-        work = (x["s1"] - x["s0"]) / 60000 if x["s0"] and x["s1"] > x["s0"] else x["drive"]
-        out.append({"name": "ไม่แสดงตัวตน (" + ", ".join(x["plates"]) + ")" if x["nocard"] else (x["name"] or x["card"]),
-                    "card": x["card"], "nocard": x["nocard"], "plates": x["plates"], "drive": round(x["drive"]), "work": round(work),
-                    "drive_s": _hm(x["drive"]), "work_s": _hm(work), "start": th(x["s0"]), "end": th(x["s1"]), "open": x["open"]})
-    try:
-        area = {_norm_ws(pp["name"]): pp.get("area", "") for pp in driver_docs()["people"]}
-    except Exception:
-        area = {}
-    for y in out:
-        y["area"] = area.get(_norm_ws(y["name"]), "")
-    # ชั่วโมงทำงาน (กฎผู้ใช้ 2026-12-04): พขร. ประจำบางปะกง/ศรีราชา = ออกลานประจำ → กลับเข้าลานเดิม
-    # ไม่ได้เข้า/ออกลานวันนั้น = นับช่วงที่บัตรอยู่บนรถ (ขับครั้งแรก → ครั้งสุดท้าย) แบบเดิม
+        if not s0 or not s1:
+            continue
+        x = cards.setdefault(card, {"pp": pp, "st": []})
+        x["st"].append((s0, s1, mins, _norm_ws(_cell(r, 2)), _norm_ws(_cell(r, 6)) == "กำลังขับ"))
+
     try:
         ev = _fetch_sheet(DRV_HOURS_SRC, DRV_YARD_TAB)[1:]
         yard_ok = True
     except Exception:
         ev, yard_ok = [], False
-    evs = []
+    by_plate = {}
     for r in ev:
-        if dkey(_cell(r, 0)) != date_iso:
-            continue
         try:
-            evs.append((float(_cell(r, 6) or 0), _norm_ws(_cell(r, 2)), _norm_ws(_cell(r, 3)), _norm_ws(_cell(r, 4))))
+            by_plate.setdefault(_norm_ws(_cell(r, 2)), []).append((float(_cell(r, 6) or 0), _norm_ws(_cell(r, 3)), _norm_ws(_cell(r, 4))))
         except ValueError:
             pass
-    evs.sort()
-    th2 = lambda ms: (datetime.utcfromtimestamp(ms / 1000) + timedelta(hours=7)).strftime("%H:%M")
-    for y in out:
-        y["how"] = "บัตร"
-        if y["nocard"] or y["area"] not in ("บางปะกง", "ศรีราชา"):
+    for v in by_plate.values():
+        v.sort()
+
+    now_ms = time() * 1000
+    out = []
+    for card, x in cards.items():
+        pp, st = x["pp"], sorted(x["st"])
+        area = pp.get("area", "")
+        def drive_in(t0, t1):                          # นาทีขับของบัตรนี้ในช่วง t0–t1 (ช่วงขับที่คร่อมขอบ นับตามสัดส่วน)
+            m = 0.0
+            for s0, s1, mins, _pl, _o in st:
+                lo, hi = max(s0, t0), min(s1, t1)
+                if hi > lo:
+                    m += mins * ((hi - lo) / (s1 - s0) if s1 > s0 else 1)
+            return m
+        rounds = []
+        if area in ("บางปะกง", "ศรีราชา"):
+            for pl in {y[3] for y in st}:
+                evs = by_plate.get(pl, [])
+                for i, (t0, yd, what) in enumerate(evs):
+                    if what != "ออก" or yd != area:
+                        continue
+                    t1 = next((e[0] for e in evs[i + 1:] if e[2] == "เข้า" and e[1] == area), None)
+                    end = t1 or now_ms
+                    if not any(y[3] == pl and y[1] > t0 and y[0] < end for y in st):   # บัตรคนนี้ไม่ได้อยู่บนรถรอบนั้น
+                        continue
+                    rounds.append({"t0": t0, "t1": t1, "how": "ลาน " + area})
+        if not any(day_of(r["t0"]) == date_iso for r in rounds):
+            yard = list(rounds)
+            cur = None                                 # ไม่มีรอบลานที่เริ่มวันนี้ → รอบจากบัตร (พักเกิน 8 ชม. = จบรอบ)
+            for s0, s1, mins, pl, op in st:
+                if any(r["t0"] <= s0 <= (r["t1"] or now_ms) for r in yard):
+                    continue
+                if cur and (s0 - cur["e"]) / 60000 < DRV_ROUND_GAP:
+                    cur["e"] = max(cur["e"], s1); cur["open"] = cur["open"] or op
+                else:
+                    cur = {"t0": s0, "e": s1, "open": op, "how": "บัตร"}
+                    rounds.append(cur)
+            for r in rounds:
+                if r.get("how") == "บัตร":
+                    r["t1"] = None if r["open"] else r["e"]
+                    r["last"] = r["e"]
+        mine = sorted([r for r in rounds if day_of(r["t0"]) == date_iso], key=lambda r: r["t0"])
+        if not mine:
             continue
-        mine = [e for e in evs if e[1] in y["plates"] and e[2] == y["area"]]
-        t0 = next((e[0] for e in mine if e[3] == "ออก"), None)
-        if t0 is None:
-            continue
-        t1 = next((e[0] for e in mine if e[3] == "เข้า" and e[0] > t0), None)
-        end = t1 or (time() * 1000 if date_iso == _today_thai() else None)
-        if not end:
-            continue
-        y["work"] = round((end - t0) / 60000)
-        y["work_s"] = _hm(y["work"])
-        y["start"], y["end"] = th2(t0), (th2(t1) if t1 else "ยังไม่กลับ")
-        y["how"] = "ลาน " + y["area"]
-    out.sort(key=lambda y: (y["nocard"], -y["drive"]))
+        work = drive = 0.0
+        for r in mine:
+            end = r["t1"] or (r.get("last") if r["how"] == "บัตร" else None) or now_ms
+            work += (end - r["t0"]) / 60000
+            drive += drive_in(r["t0"], end)
+        last = mine[-1]
+        out.append({"name": pp["name"], "card": card, "nocard": False, "area": area,
+                    "plates": sorted({y[3] for y in st if any(y[1] > r["t0"] and y[0] < (r["t1"] or now_ms) for r in mine)}),
+                    "drive": round(drive), "work": round(work), "drive_s": _hm(drive), "work_s": _hm(work),
+                    "start": when(mine[0]["t0"]), "end": when(last["t1"]) if last["t1"] else ("ยังไม่กลับ" if last["how"] != "บัตร" else "กำลังขับ"),
+                    "open": any(y[4] for y in st), "how": last["how"] + (f" · {len(mine)} รอบ" if len(mine) > 1 else ""), "rounds": len(mine)})
+    out.sort(key=lambda y: -y["work"])
     return {"date": date_iso, "days": sorted(days, reverse=True), "people": out, "yard_ok": yard_ok}
 
 
@@ -9349,7 +9377,7 @@ async function loadHours(d, go){
       '<td' + red(x.drive) + '><b>' + esc(x.drive_s) + '</b></td><td' + red(x.work) + '>' + esc(x.work_s) + '</td><td>' + esc(x.start) + '</td><td>' + esc(x.end) + '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
       '<tr><td colspan="8" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
     '</tbody></table></div>' +
-    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · วันไหนไม่ได้เข้า/ออกลาน = นับช่วงบัตรอยู่บนรถ (ขับครั้งแรก → ครั้งสุดท้าย)' + (j.yard_ok ? '' : ' · ⚠ ยังไม่มีแท็บ เข้าออกลาน ในไฟล์ Master — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
+    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังไม่มีแท็บ เข้าออกลาน ในไฟล์ Master — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
   box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
   box.querySelectorAll('[data-ar]').forEach(b => b.onclick = () => { box.dataset.ar = b.dataset.ar; loadHours(j.date, true); });
   box.querySelector('#hrsSave').onclick = async ev => {
