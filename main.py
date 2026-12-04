@@ -4634,7 +4634,8 @@ DRV_HOURS_SRC = os.environ.get("DRV_HOURS_SRC", "1FIXB3TT3b68ho2pc0lrYi4IOuXmCw4
 DRV_HOURS_SRC_TAB = "ช่วงเวลาขับ"
 DRV_HOURS_GID = int(os.environ.get("DRV_HOURS_GID", "1491333531") or 1491333531)
 DRV_HOURS_HEAD = "ชื่อ-สกุล (ช่อง = ชม.ขับ/ชม.ทำงาน)"
-DRV_YARD_TAB = "เข้าออกลาน"     # สคริปต์ชั่วโมงขับ (gpszaa/apps-script/driver-hours.gs) จดตอนรถ ออก/เข้า ลานบางปะกง·ศรีราชา
+DRV_YARD_SRC = os.environ.get("DRV_YARD_SRC", "169NrIaBnZn5i8xW_pFJnb9Ks1weeM5lBjE5vQFeYRrw")   # ไฟล์ "เข้าออกลาน พขร." (แยกจาก Master เพราะ Master หนัก)
+DRV_YARD_TAB = "เข้าออกลาน"     # สคริปต์ yard-log.gs (gpszaa/apps-script) · แถวละรอบ: วันที่|ทะเบียน|ลาน|ออก|เข้า|ชม.ทำงาน|บัตรบนรถ|tsออก|tsเข้า
 
 
 def _hm(mins) -> str:
@@ -4690,18 +4691,24 @@ def _drive_hours(date_iso: str) -> dict:
         x["st"].append((s0, s1, mins, _norm_ws(_cell(r, 2)), _norm_ws(_cell(r, 6)) == "กำลังขับ"))
 
     try:
-        ev = _fetch_sheet(DRV_HOURS_SRC, DRV_YARD_TAB)[1:]
+        ev = _fetch_sheet(DRV_YARD_SRC, DRV_YARD_TAB)[1:]
         yard_ok = True
     except Exception:
         ev, yard_ok = [], False
-    by_plate = {}
+    by_plate = {}                                     # ทะเบียน → [(tsออก, tsเข้า|None, ลาน, {บัตรทุกใบที่เคยเสียบในรอบ})]
     for r in ev:
         try:
-            by_plate.setdefault(_norm_ws(_cell(r, 2)), []).append((float(_cell(r, 6) or 0), _norm_ws(_cell(r, 3)), _norm_ws(_cell(r, 4))))
+            t0 = float(_cell(r, 7) or 0)
         except ValueError:
-            pass
-    for v in by_plate.values():
-        v.sort()
+            continue
+        if not t0:
+            continue
+        try:
+            t1 = float(_cell(r, 8) or 0) or None
+        except ValueError:
+            t1 = None
+        cs = {_norm_ws(c) for c in re.split(r"[|/]", _cell(r, 6) or "") if _norm_ws(c)}
+        by_plate.setdefault(_norm_ws(_cell(r, 1)), []).append((t0, t1, _norm_ws(_cell(r, 2)), cs))
 
     now_ms = time() * 1000
     out = []
@@ -4717,16 +4724,14 @@ def _drive_hours(date_iso: str) -> dict:
             return m
         rounds = []
         if area in ("บางปะกง", "ศรีราชา"):
-            for pl in {y[3] for y in st}:
-                evs = by_plate.get(pl, [])
-                for i, (t0, yd, what) in enumerate(evs):
-                    if what != "ออก" or yd != area:
+            # รอบลาน: บัตรคนนี้อยู่ในรายการบัตรของรอบ (ไป 2 คน = ได้ชั่วโมงทำงานทั้งคู่) หรือมีช่วงขับบนรถคันนั้นในรอบ
+            for pl, rs in by_plate.items():
+                for t0, t1, yd, cs in rs:
+                    if yd != area:
                         continue
-                    t1 = next((e[0] for e in evs[i + 1:] if e[2] == "เข้า" and e[1] == area), None)
                     end = t1 or now_ms
-                    if not any(y[3] == pl and y[1] > t0 and y[0] < end for y in st):   # บัตรคนนี้ไม่ได้อยู่บนรถรอบนั้น
-                        continue
-                    rounds.append({"t0": t0, "t1": t1, "how": "ลาน " + area})
+                    if card in cs or any(y[3] == pl and y[1] > t0 and y[0] < end for y in st):
+                        rounds.append({"t0": t0, "t1": t1, "how": "ลาน " + area})
         if not any(day_of(r["t0"]) == date_iso for r in rounds):
             yard = list(rounds)
             cur = None                                 # ไม่มีรอบลานที่เริ่มวันนี้ → รอบจากบัตร (พักเกิน 8 ชม. = จบรอบ)
@@ -4745,6 +4750,15 @@ def _drive_hours(date_iso: str) -> dict:
         mine = sorted([r for r in rounds if day_of(r["t0"]) == date_iso], key=lambda r: r["t0"])
         if not mine:
             continue
+        # สถานะตอนนี้ (ไว้จัดงาน): รอบล่าสุดยังไม่จบ = กำลังทำงาน · จบแล้ว = พักมากี่ชม. (ครบ 8 ชม. = พร้อมรับงาน)
+        lr = max(rounds, key=lambda r: r["t0"])
+        lend = lr.get("t1") or (lr.get("last") if lr["how"] == "บัตร" and not lr.get("open") else None)
+        if lend is None:
+            now_st = {"state": "work", "work_min": round((now_ms - lr["t0"]) / 60000)}
+        else:
+            rest = (now_ms - lend) / 60000
+            now_st = {"state": "ready" if rest >= DRV_ROUND_GAP else "rest", "rest_min": round(rest),
+                      "ready_at": thd(lend + DRV_ROUND_GAP * 60000).strftime("%d/%m %H:%M")}
         work = drive = 0.0
         for r in mine:
             end = r["t1"] or (r.get("last") if r["how"] == "บัตร" else None) or now_ms
@@ -4755,7 +4769,7 @@ def _drive_hours(date_iso: str) -> dict:
                     "plates": sorted({y[3] for y in st if any(y[1] > r["t0"] and y[0] < (r["t1"] or now_ms) for r in mine)}),
                     "drive": round(drive), "work": round(work), "drive_s": _hm(drive), "work_s": _hm(work),
                     "start": when(mine[0]["t0"]), "end": when(last["t1"]) if last["t1"] else ("ยังไม่กลับ" if last["how"] != "บัตร" else "กำลังขับ"),
-                    "open": any(y[4] for y in st), "how": last["how"] + (f" · {len(mine)} รอบ" if len(mine) > 1 else ""), "rounds": len(mine)})
+                    "open": any(y[4] for y in st), "how": last["how"] + (f" · {len(mine)} รอบ" if len(mine) > 1 else ""), "rounds": len(mine), "now": now_st})
     out.sort(key=lambda y: -y["work"])
     return {"date": date_iso, "days": sorted(days, reverse=True), "people": out, "yard_ok": yard_ok}
 
@@ -9365,19 +9379,34 @@ async function loadHours(d, go){
   const red = m => m > 720 ? ' style="color:#b91c1c;font-weight:700"' : '';
   const AR = box.dataset.ar || '', areas = [...new Set(j.people.map(x => x.area).filter(Boolean))].sort();
   const list = j.people.filter(x => !AR || x.area === AR);
+  // สรุปไว้จัดงาน: ตอนนี้ใครพร้อม / พักไม่ครบ / กำลังทำงาน (ตามพื้นที่ที่กรอง)
+  const hm = m => Math.floor(m / 60) + ':' + String(Math.round(m % 60)).padStart(2, '0');
+  const P = list.filter(x => !x.nocard), st = x => (x.now || {}).state;
+  const chip = (x, t) => '<span style="display:inline-block;margin:2px 4px 2px 0;padding:1px 8px;border-radius:8px;background:var(--card);border:1px solid var(--line);font-size:12.5px">' + esc(x.name) + ' <b>' + t + '</b></span>';
+  const grp = (title, col, xs, t) => '<div style="flex:1 1 260px;border:2px solid ' + col + ';border-radius:12px;padding:8px 12px"><div style="font-weight:800;color:' + col + '">' + title + ' · ' + xs.length + ' คน</div>' +
+    (xs.map(x => chip(x, t(x))).join('') || '<span class="mut">–</span>') + '</div>';
+  const R = P.filter(x => st(x) === 'ready').sort((a, b) => b.now.rest_min - a.now.rest_min);
+  const S = P.filter(x => st(x) === 'rest').sort((a, b) => b.now.rest_min - a.now.rest_min);
+  const W = P.filter(x => st(x) === 'work').sort((a, b) => b.now.work_min - a.now.work_min);
+  const summ = P.length ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">' +
+    grp('🟢 พร้อมรับงาน (พักครบ 8 ชม.)', '#16a34a', R, x => 'พัก ' + hm(x.now.rest_min)) +
+    grp('🟡 พักยังไม่ครบ 8 ชม.', '#d97706', S, x => 'พร้อม ' + esc(x.now.ready_at.slice(6))) +
+    grp('🔵 กำลังทำงาน', '#2563eb', W, x => 'ทำแล้ว ' + hm(x.now.work_min) + (x.now.work_min >= 720 ? ' ⚠' : ' · เหลือ ' + hm(720 - x.now.work_min))) +
+    '</div><p class="mut" style="font-size:12px;margin:0 0 6px">สถานะคิดจากตอนนี้ ไม่ขึ้นกับวันที่ที่เลือก · ครบ 12 ชม. = ⚠ · คนที่ไม่มีรอบในวันที่เลือกจะไม่อยู่ในรายการ — เลือกวันนี้เพื่อดูไว้จัดงาน</p>' : '';
   box.innerHTML = '<div class="bx"><div class="hd"><span>⏱ ชั่วโมงขับ / ชั่วโมงทำงาน</span></div>' +
     '<div class="tl" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">' + [''].concat(areas).map(a => '<button type="button" class="dpb' + (a === AR ? ' pri' : '') + '" data-ar="' + esc(a) + '">' +
       esc(a || 'ทุกพื้นที่') + ' <small>(' + j.people.filter(x => !x.nocard && (!a || x.area === a)).length + ')</small></button>').join('') + '</div>' +
     '<div class="tl"><input type="date" id="hrsD" value="' + esc(j.date) + '" style="padding:6px 10px;border:1px solid var(--line);border-radius:8px"> ' +
     '<b>' + esc(['อาทิตย์','จันทร์','อังคาร','พุธ','พฤหัสบดี','ศุกร์','เสาร์'][new Date(j.date + 'T12:00:00').getDay()] + ' ' + j.date.slice(8, 10) + '/' + j.date.slice(5, 7) + '/' + j.date.slice(0, 4)) + '</b> <span class="mut">' + list.filter(x => !x.nocard).length + ' คน</span> ' +
     '<button type="button" class="dpb pri" id="hrsSave"' + (j.block || !list.length ? ' disabled' : '') + '>💾 ลงชีตวันนี้ (คอลัมน์ ' + esc(j.date.slice(8, 10) + '/' + j.date.slice(5, 7)) + ')</button></div>' +
-    (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') +
-    '<div class="tw"><table><thead><tr><th>วันที่</th><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รถ</th><th>ชั่วโมงขับ</th><th>ชั่วโมงทำงาน</th><th>เริ่ม</th><th>เลิก</th><th>นับจาก</th></tr></thead><tbody>' +
+    (j.block ? '<p class="mut">⚠ ' + esc(j.block) + '</p>' : '') + summ +
+    '<div class="tw"><table><thead><tr><th>วันที่</th><th class="nm">ชื่อ-สกุล</th><th>ประจำพื้นที่</th><th>รถ</th><th>ชั่วโมงขับ</th><th>ชั่วโมงทำงาน</th><th>เริ่ม</th><th>เลิก</th><th>ตอนนี้</th><th>นับจาก</th></tr></thead><tbody>' +
     (list.map(x => '<tr' + (x.nocard ? ' class="mut"' : '') + '><td>' + esc(x.day || '') + '</td><td class="nm">' + esc(x.name) + (x.open ? ' <small style="color:#16a34a">● กำลังขับ</small>' : '') + '</td><td>' + esc(x.area || '–') + '</td><td>' + esc(x.plates.join(', ')) + '</td>' +
-      '<td' + red(x.drive) + '><b>' + esc(x.drive_s) + '</b></td><td' + red(x.work) + '>' + esc(x.work_s) + '</td><td>' + esc(x.start) + '</td><td>' + esc(x.end) + '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
-      '<tr><td colspan="9" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
+      '<td' + red(x.drive) + '><b>' + esc(x.drive_s) + '</b></td><td' + red(x.work) + '>' + esc(x.work_s) + '</td><td>' + esc(x.start) + '</td><td>' + esc(x.end) + '</td><td>' + (st(x) === 'ready' ? '<b style="color:#16a34a">พร้อม</b>' : st(x) === 'rest' ? '<span style="color:#d97706">พัก ' + hm(x.now.rest_min) + '</span>' : st(x) === 'work' ? '<span style="color:#2563eb">ทำงาน</span>' : '') +
+      '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
+      '<tr><td colspan="10" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
     '</tbody></table></div>' +
-    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังไม่มีแท็บ เข้าออกลาน ในไฟล์ Master — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
+    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม (ไม่กลับลาน = จบตอนจอดพักครบ 8 ชม.) · ไป 2 คน = ได้ชั่วโมงทำงานทั้งคู่ · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังอ่านไฟล์ เข้าออกลาน พขร. ไม่ได้ — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
   box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
   box.querySelectorAll('[data-ar]').forEach(b => b.onclick = () => { box.dataset.ar = b.dataset.ar; loadHours(j.date, true); });
   box.querySelector('#hrsSave').onclick = async ev => {
