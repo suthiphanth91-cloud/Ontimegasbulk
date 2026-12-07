@@ -4796,6 +4796,58 @@ def plan_drive_hours(date: str = ""):
     return j
 
 
+DRV_WEEK_CAP = 72 * 60          # เพดานชั่วโมงทำงานต่อ 7 วัน (นาที) — ผู้ใช้ 2026-12-07
+
+
+@app.get("/api/plan/drive-week", include_in_schema=False)
+def plan_drive_week(end: str = ""):
+    """สรุป 7 วันย้อนหลัง (ถึงวัน end) ต่อคน: ชั่วโมงทำงาน/ขับรายวัน + สถานะวันนั้นจากตารางสถานะ ข้อมูลพขร (หยุด/ลา/อบรม …)"""
+    e = end if re.match(r"^\d{4}-\d{2}-\d{2}$", end or "") else _today_thai()
+    d0 = datetime.strptime(e, "%Y-%m-%d") - timedelta(days=6)
+    days = [(d0 + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    nmk = lambda v: re.sub(r"^(นางสาว|นาย|นาง|น\.ส\.|ว่าที่\s*ร\.?ต\.?)\s*", "", _norm_ws(v)).replace(" ", "")
+    ppl = {}
+    for i, d in enumerate(days):
+        for x in _drive_hours(d)["people"]:
+            k = nmk(x["name"])
+            y = ppl.setdefault(k, {"name": x["name"], "area": x.get("area", ""), "work": [0] * 7, "drive": [0] * 7})
+            y["work"][i] += x["work"]; y["drive"][i] += x["drive"]
+    # สถานะรายวันจากตารางสถานะ (แท็บ ข้อมูลพขร.) — อ่านไม่ได้ก็ยังโชว์ชั่วโมงได้
+    st_ok, st = True, {}
+    try:
+        a = _ahead_data(days[0], 7)
+        lg = {x["code"].upper(): x for x in a["driver_legend"]}
+        for r in a["drivers"]:
+            st[nmk(r["key"])] = (r["key"], [(c, (lg.get(c) or {}).get("desc", ""), (lg.get(c) or {}).get("kind", "")) for c in r["codes"]])
+    except Exception:
+        st_ok = False
+    try:
+        area_of = {nmk(pp["name"]): pp.get("area", "") for pp in driver_docs()["people"]}
+    except Exception:
+        area_of = {}
+    out = []
+    for k in set(ppl) | {k for k in st if k in area_of}:
+        y = ppl.get(k) or {"name": st[k][0], "area": area_of.get(k, ""), "work": [0] * 7, "drive": [0] * 7}
+        codes = st.get(k, (None, [("", "", "")] * 7))[1]
+        cells, off, leave, clash = [], 0, 0, 0
+        for i in range(7):
+            c, desc, kind = codes[i] if i < len(codes) else ("", "", "")
+            down = kind == "down"
+            if down and "หยุด" in desc:
+                off += 1
+            elif down:
+                leave += 1
+            if down and y["work"][i] > 0:
+                clash += 1
+            cells.append({"work": y["work"][i], "drive": y["drive"][i], "code": c, "desc": desc, "down": down})
+        tw, worked = sum(y["work"]), sum(1 for m in y["work"] if m > 0)
+        flags = (["over"] if tw > DRV_WEEK_CAP else []) + (["nooff"] if worked >= 7 else []) + (["clash"] if clash else [])
+        out.append({"name": y["name"], "area": y["area"] or area_of.get(k, ""), "cells": cells, "work": tw, "drive": sum(y["drive"]),
+                    "work_s": _hm(tw), "drive_s": _hm(sum(y["drive"])), "worked": worked, "off": off, "leave": leave, "flags": flags})
+    out.sort(key=lambda r: (-len(r["flags"]), -r["work"]))
+    return {"end": e, "days": days, "cap": DRV_WEEK_CAP, "people": out, "status_ok": st_ok}
+
+
 class DriveHoursSave(BaseModel):
     date: str
     by: str = ""
@@ -9430,6 +9482,10 @@ async function loadHours(d, go){
       '<tr><td colspan="10" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
     '</tbody></table></div>' +
     '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม (ไม่กลับลาน = จบตอนจอดพักครบ 8 ชม.) · ไป 2 คน = ได้ชั่วโมงทำงานทั้งคู่ · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังอ่านแท็บ ชั่วโมงทำงาน (ไฟล์ข้อมูลรถ+พขร) ไม่ได้ — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
+  const wk = document.createElement('div'); wk.id = 'wkBox'; wk.style.marginTop = '14px';
+  wk.innerHTML = '<button type="button" class="dpb pri" id="wkGo">📅 สรุป 7 วันย้อนหลัง (ถึง ' + esc(j.date.slice(8, 10) + '/' + j.date.slice(5, 7)) + ') — เกิน 72 ชม.ไหม / หยุดกี่วัน</button>';
+  box.querySelector('.bx').appendChild(wk);
+  wk.querySelector('#wkGo').onclick = () => loadWeek(j.date, AR);
   box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
   box.querySelectorAll('[data-ar]').forEach(b => b.onclick = () => { box.dataset.ar = b.dataset.ar; loadHours(j.date, true); });
   box.querySelector('#hrsSave').onclick = async ev => {
@@ -9441,6 +9497,31 @@ async function loadHours(d, go){
     catch(e){ toast('ลงชีตไม่ได้ — ' + e.message, true); }
     ev.target.disabled = false; ev.target.textContent = '💾 ลงชีตวันนี้';
   };
+}
+async function loadWeek(end, AR){
+  const wk = document.getElementById('wkBox'); if(!wk) return;
+  wk.innerHTML = '<p class="mut">⏳ กำลังรวม 7 วัน…</p>';
+  let j; try{ const r = await fetch('/api/plan/drive-week?end=' + end); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
+  catch(e){ wk.innerHTML = '<p style="color:#b91c1c">สรุป 7 วันไม่ได้ — ' + esc(e.message) + '</p>'; return; }
+  const hm = m => Math.floor(m / 60) + ':' + String(Math.round(m % 60)).padStart(2, '0');
+  const TH = ['อา','จ','อ','พ','พฤ','ศ','ส'], dd = d => TH[new Date(d + 'T12:00:00').getDay()] + ' ' + (+d.slice(8, 10));
+  const list = j.people.filter(x => (!AR || x.area === AR) && (x.work || x.off || x.leave));
+  const FL = {over: ['🔴 เกิน 72 ชม.', '#b91c1c'], nooff: ['🟠 ไม่ได้หยุด 7 วัน', '#c2410c'], clash: ['🟠 ทำงานแต่ชีตลงหยุด/ลา', '#c2410c']};
+  const cell = c => c.down ? '<td style="background:#fee2e2;color:#991b1b;font-weight:700" title="' + esc(c.desc) + (c.work ? ' — แต่มีชั่วโมงทำงาน ' + hm(c.work) : '') + '">' + esc(c.desc || c.code) + (c.work ? '<br><small>⚠ ' + hm(c.work) + '</small>' : '') + '</td>'
+    : c.work ? '<td' + (c.work > 720 ? ' style="color:#b91c1c;font-weight:700"' : '') + ' title="ขับ ' + hm(c.drive) + '">' + hm(c.work) + '</td>'
+    : '<td class="mut">' + (c.code ? esc(c.code) : '–') + '</td>';
+  const bar = x => { const p = Math.min(100, Math.round(x.work / j.cap * 100)), col = x.work > j.cap ? '#dc2626' : x.work > j.cap * 0.85 ? '#f59e0b' : '#16a34a';
+    return '<td style="min-width:130px"><b' + (x.work > j.cap ? ' style="color:#b91c1c"' : '') + '>' + esc(x.work_s) + '</b> <small class="mut">/ 72</small><div style="height:6px;background:var(--line);border-radius:4px;margin-top:3px"><div style="width:' + p + '%;height:6px;border-radius:4px;background:' + col + '"></div></div></td>'; };
+  const nOver = list.filter(x => x.flags.indexOf('over') >= 0).length, nNo = list.filter(x => x.flags.indexOf('nooff') >= 0).length;
+  wk.innerHTML = '<h4 style="margin:6px 0">📅 สรุป 7 วันย้อนหลัง ' + esc(dd(j.days[0]) + '/' + j.days[0].slice(5, 7) + ' – ' + dd(j.days[6]) + '/' + j.days[6].slice(5, 7)) + (AR ? ' · ' + esc(AR) : '') +
+    ' <small class="mut">' + list.length + ' คน · <b style="color:#b91c1c">เกิน 72 ชม. ' + nOver + '</b> · <b style="color:#c2410c">ไม่ได้หยุด ' + nNo + '</b></small></h4>' +
+    '<div class="tw"><table><thead><tr><th class="nm">ชื่อ-สกุล</th><th>พื้นที่</th>' + j.days.map(d => '<th>' + esc(dd(d)) + '</th>').join('') + '<th>รวมทำงาน</th><th>ขับรวม</th><th>หยุด</th><th>ผล</th></tr></thead><tbody>' +
+    (list.map(x => '<tr><td class="nm">' + esc(x.name) + '</td><td>' + esc(x.area || '–') + '</td>' + x.cells.map(cell).join('') + bar(x) + '<td>' + esc(x.drive_s) + '</td>' +
+      '<td>' + x.off + ' วัน' + (x.leave ? ' <small class="mut">(+ลา/อื่น ' + x.leave + ')</small>' : '') + '</td>' +
+      '<td>' + (x.flags.map(f => '<div style="color:' + FL[f][1] + ';font-weight:700;white-space:nowrap">' + FL[f][0] + '</div>').join('') || '<span style="color:#16a34a">✅ ปกติ</span>') + '</td></tr>').join('') ||
+      '<tr><td colspan="13" class="mut">ไม่มีข้อมูล</td></tr>') + '</tbody></table></div>' +
+    '<p class="tipd">ช่องวัน = ชั่วโมงทำงานของรอบที่เริ่มวันนั้น (ชี้ดูชั่วโมงขับ) · ช่องแดง = ตารางสถานะ ข้อมูลพขร ลงว่า หยุด/ลา/อบรม ฯลฯ · หยุด = นับรหัสที่เป็น “หยุด” · ' +
+    'รวมทำงานเทียบ 72 ชม. (เขียว / เหลือง ≥ 85% / แดง เกินเพดาน) · เรียงคนที่มีเรื่องขึ้นก่อน · ข้อมูลบัตรย้อนหลังได้ 7 วัน' + (j.status_ok ? '' : ' · ⚠ อ่านตารางสถานะ ข้อมูลพขร ไม่ได้ — ยังไม่มีวันหยุด') + '</p>';
 }
 async function loadDocs(){
   let box = document.getElementById('depotBox');
