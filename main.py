@@ -230,13 +230,14 @@ PAGES = [
     #  "api": ("/api/report/fuel",), "inherit": "report"},
 ]
 # หน้าย่อยที่ใช้สิทธิ์ของหน้าอื่น: ตารางสถานะ พขร./รถ ทั้งเดือน (แก้ลงชีตได้ → สิทธิ์แผนงาน)
-EXTRA_PAGES = {"/plan/people": "plan", "/plan/cars": "plan"}
+EXTRA_PAGES = {"/plan/people": "plan", "/plan/hours": "plan", "/plan/cars": "plan"}
 # เมนูซ้าย: (หัวกลุ่ม หรือ None = ลิงก์เดี่ยว, [(path, ชื่อ, สิทธิ์)])
 MENU_GROUPS = [
     (None, [("/", "🚛 เช็กรถ", "car")]),
-    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
+    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร", "plan"), ("/plan/hours", "⏱ ชั่วโมงขับ/ทำงาน", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
     ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "รายงาน รถพร้อมใช้", "ready")]),
 ]
+MENU_SUB2 = {"/plan/hours"}                       # เมนูย่อยชั้นที่ 2 (ย่อหน้าลึกกว่า) — ชั่วโมงขับ อยู่ใต้ ข้อมูลพขร
 ADMIN_MENU = [("/users", "👥 ผู้ใช้")]                 # หน้าของผู้ดูแล (โชว์ในเมนูเฉพาะผู้ดูแล) — /settings เข้าจากลิงก์ในหน้าเดิม
 PAGE_PERMS = tuple(p["key"] for p in PAGES)
 PERMS_ALL  = frozenset(PAGE_PERMS + ("admin",))
@@ -413,6 +414,7 @@ _MENU_EXTRA = """  <style>
   .side details.mg:not([open])>summary::after{transform:rotate(-90deg)}
   .side .mgh.in{color:#2563eb}
   .side .menu.sub{font-size:13px;font-weight:600;padding-left:26px}
+  .side .menu.sub2{font-size:12.5px;font-weight:500;padding-left:40px}
   @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} #sideX,#sideO{display:none !important} }
   #sideX{order:-1;display:flex;align-items:center;justify-content:center;gap:6px;width:100%;border:1px solid var(--line);background:var(--plane,#f3f4f6);color:var(--ink);border-radius:10px;padding:7px 8px;cursor:pointer;font:inherit;font-size:13px;font-weight:700;margin-bottom:4px}
   #sideX:hover,#sideO:hover{background:#e0e7ff}
@@ -650,7 +652,7 @@ def _nav(html: str, request: Request) -> str:
             menu += "".join(link(u, t) for u, t in ok)
             continue
         menu += (f'  <details class="mg" data-g="{gi}" open><summary class="menu mgh{" in" if any(u == here for u, _ in ok) else ""}">{title}</summary>\n'
-                 + "".join(link(u, t, "menu sub") for u, t in ok) + '  </details>\n')
+                 + "".join(link(u, t, "menu sub" + (" sub2" if u in MENU_SUB2 else "")) for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
     menu += _MENU_EXTRA
     if "plan" in perms:
@@ -5997,6 +5999,11 @@ def plan_people_page(request: Request):
     return _nav(PLAN_HTML.replace("<body>", '<body class="ahonly" data-ahtab="driver">', 1), request)
 
 
+@app.get("/plan/hours", response_class=HTMLResponse, include_in_schema=False)
+def plan_hours_page(request: Request):
+    return _nav(PLAN_HTML.replace("<body>", '<body class="ahonly" data-ahtab="hours">', 1), request)
+
+
 @app.get("/plan/cars", response_class=HTMLResponse, include_in_schema=False)
 def plan_cars_page(request: Request):
     return _nav(PLAN_HTML.replace("<body>", '<body class="ahonly" data-ahtab="car">', 1), request)
@@ -9356,10 +9363,14 @@ async function openAhead(from){
 }
 document.addEventListener('keydown', e => { if(e.key === 'Escape' && !document.getElementById('stPop') && !AHONLY) closeAhead(); });
 const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพร้อมรับงาน / รถพร้อมใช้: ตารางสถานะเต็มหน้า ไม่มีปุ่มปิด
-if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
+if(AHONLY === 'hours') setTimeout(() => {               // หน้า ⏱ ชั่วโมงขับ/ทำงาน: มีแต่กล่องชั่วโมง (ไม่โหลดตารางสถานะ/เอกสาร)
+  document.title = 'ชั่วโมงขับ/ทำงาน พขร — Gasbulk Track PTGLG';
+  loadHours();
+}, 0);
+else if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
   AH_TAB = AHONLY; AH_ALL = true;
   document.title = (AHONLY === 'car' ? 'ข้อมูลรถ' : 'ข้อมูลพขร') + ' — Gasbulk Track PTGLG';
-  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs().then(() => loadHours()); });
+  (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
 }, 0);
 async function loadHours(d, go){
   let box = document.getElementById('hrsBox');
