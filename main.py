@@ -234,10 +234,11 @@ EXTRA_PAGES = {"/plan/people": "plan", "/plan/hours": "plan", "/plan/cars": "pla
 # เมนูซ้าย: (หัวกลุ่ม หรือ None = ลิงก์เดี่ยว, [(path, ชื่อ, สิทธิ์)])
 MENU_GROUPS = [
     (None, [("/", "🚛 เช็กรถ", "car")]),
-    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร", "plan"), ("/plan/hours", "⏱ ชั่วโมงขับ/ทำงาน", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
+    ("🚚 จัดส่ง", [("/plan", "แผนงาน", "plan"), ("/plan/people", "ข้อมูลพขร", "plan"), ("/plan/hours", "⏱ ชม.ขับ/ทำงาน", "plan"), ("/plan/cars", "ข้อมูลรถ", "plan")]),
     ("📊 รายงาน Dashboard", [("/report", "รายงาน On Time", "report"), ("/ready", "รายงาน รถพร้อมใช้", "ready")]),
 ]
-MENU_SUB2 = {"/plan/hours"}                       # เมนูย่อยชั้นที่ 2 (ย่อหน้าลึกกว่า) — ชั่วโมงขับ อยู่ใต้ ข้อมูลพขร
+MENU_SUB2 = {"/plan/hours"}
+MENU_SUB2_PARENT = "/plan/people"                  # เมนูแม่ของชั้น 2 — มีปุ่ม ▾ กดซ่อน/แสดง (จำไว้ในเครื่อง)                       # เมนูย่อยชั้นที่ 2 (ย่อหน้าลึกกว่า) — ชั่วโมงขับ อยู่ใต้ ข้อมูลพขร
 ADMIN_MENU = [("/users", "👥 ผู้ใช้")]                 # หน้าของผู้ดูแล (โชว์ในเมนูเฉพาะผู้ดูแล) — /settings เข้าจากลิงก์ในหน้าเดิม
 PAGE_PERMS = tuple(p["key"] for p in PAGES)
 PERMS_ALL  = frozenset(PAGE_PERMS + ("admin",))
@@ -414,7 +415,11 @@ _MENU_EXTRA = """  <style>
   .side details.mg:not([open])>summary::after{transform:rotate(-90deg)}
   .side .mgh.in{color:#2563eb}
   .side .menu.sub{font-size:13px;font-weight:600;padding-left:26px}
-  .side .menu.sub2{font-size:12.5px;font-weight:500;padding-left:40px}
+  .side .subtg{float:right;padding:0 4px;margin-left:4px;cursor:pointer;opacity:.75;transition:transform .15s}
+  .side .subtg:hover{opacity:1}
+  .side.sub2off .subtg{transform:rotate(-90deg)}
+  .side.sub2off .menu.sub2{display:none}
+  .side .menu.sub2{font-size:12px;font-weight:500;padding-left:30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   @media (max-width:820px){ .side details.mg{display:contents} .side details.mg>summary{display:none} .side .menu.sub{padding-left:8px} #sideX,#sideO{display:none !important} }
   #sideX{order:-1;display:flex;align-items:center;justify-content:center;gap:6px;width:100%;border:1px solid var(--line);background:var(--plane,#f3f4f6);color:var(--ink);border-radius:10px;padding:7px 8px;cursor:pointer;font:inherit;font-size:13px;font-weight:700;margin-bottom:4px}
   #sideX:hover,#sideO:hover{background:#e0e7ff}
@@ -638,6 +643,12 @@ _NOTI_HTML = """  <a class="menu" href="#" id="notiBtn" title="แจ้งเ�
 """
 
 
+_SUB2_JS = ("<script>(function(){var s=document.currentScript.parentNode;"
+            "if(localStorage.getItem('gb_sub2_off')==='1'&&location.pathname!=='/plan/hours')s.classList.add('sub2off');"
+            "s.addEventListener('click',function(e){var t=e.target.closest('.subtg');if(!t)return;e.preventDefault();e.stopPropagation();"
+            "localStorage.setItem('gb_sub2_off',s.classList.toggle('sub2off')?'1':'0');});})();</script>\n")
+
+
 def _nav(html: str, request: Request) -> str:
     """เมนูซ้ายจากทะเบียน PAGES — โชว์เฉพาะหน้าที่คนนี้มีสิทธิ์ และไฮไลต์หน้าที่เปิดอยู่"""
     perms = getattr(request.state, "perms", PERMS_ALL)
@@ -652,13 +663,14 @@ def _nav(html: str, request: Request) -> str:
             menu += "".join(link(u, t) for u, t in ok)
             continue
         menu += (f'  <details class="mg" data-g="{gi}" open><summary class="menu mgh{" in" if any(u == here for u, _ in ok) else ""}">{title}</summary>\n'
-                 + "".join(link(u, t, "menu sub" + (" sub2" if u in MENU_SUB2 else "")) for u, t in ok) + '  </details>\n')
+                 + "".join(link(u, t + ('<span class="subtg" title="ซ่อน/แสดงเมนูย่อย">▾</span>' if u == MENU_SUB2_PARENT else ""), "menu sub" + (" sub2" if u in MENU_SUB2 else "")) for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
     menu += _MENU_EXTRA
     if "plan" in perms:
         menu += _SEARCH_HTML
     if "plan" in perms and here in ("/plan/people", "/plan/cars"):   # แจ้งเตือน: บัตร พขร. (คนพร้อมรับงาน) / ใบผ่านคลังของรถ (รถพร้อมใช้)
         menu += _NOTI_HTML
+    menu += _SUB2_JS
     side = ('<aside class="side">\n' + menu +
             '  <a class="menu out" href="/logout" title="ออกจากระบบ">🚪<span>ออกจากระบบ</span></a>\n</aside>')
     html = re.sub(r'<aside class="side">.*?</aside>', lambda _m: side, html, count=1, flags=re.S)
