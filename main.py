@@ -4648,8 +4648,8 @@ DRV_HOURS_SRC = os.environ.get("DRV_HOURS_SRC", "1FIXB3TT3b68ho2pc0lrYi4IOuXmCw4
 DRV_HOURS_SRC_TAB = "ช่วงเวลาขับ"
 DRV_HOURS_GID = int(os.environ.get("DRV_HOURS_GID", "1491333531") or 1491333531)
 DRV_HOURS_HEAD = "ชื่อ-สกุล (ช่อง = ชม.ขับ/ชม.ทำงาน)"
-DRV_YARD_SRC = os.environ.get("DRV_YARD_SRC", "169NrIaBnZn5i8xW_pFJnb9Ks1weeM5lBjE5vQFeYRrw")   # ไฟล์ "เข้าออกลาน พขร." (แยกจาก Master เพราะ Master หนัก)
-DRV_YARD_TAB = "เข้าออกลาน"     # สคริปต์ yard-log.gs (gpszaa/apps-script) · แถวละรอบ: วันที่|ทะเบียน|ลาน|ออก|เข้า|ชม.ทำงาน|บัตรบนรถ|tsออก|tsเข้า
+DRV_YARD_SRC = os.environ.get("DRV_YARD_SRC", "")   # ว่าง = ไฟล์ ข้อมูลรถ+พขร (STATUS_SHEET_ID) — ผู้ใช้ให้ลงแท็บ ชั่วโมงทำงาน (2026-12-07)
+DRV_YARD_TAB = os.environ.get("DRV_YARD_TAB", "ชั่วโมงทำงาน")     # สคริปต์ yard-log.gs (gpszaa/apps-script) · แถวละรอบ: วันที่|ทะเบียน|ลาน|ออก|เข้า|ชม.ทำงาน|บัตรบนรถ|tsออก|tsเข้า
 
 
 def _hm(mins) -> str:
@@ -4705,7 +4705,7 @@ def _drive_hours(date_iso: str) -> dict:
         x["st"].append((s0, s1, mins, _norm_ws(_cell(r, 2)), _norm_ws(_cell(r, 6)) == "กำลังขับ"))
 
     try:
-        ev = _fetch_sheet(DRV_YARD_SRC, DRV_YARD_TAB)[1:]
+        ev = _fetch_sheet(DRV_YARD_SRC or STATUS_SHEET_ID, DRV_YARD_TAB)[1:]
         yard_ok = True
     except Exception:
         ev, yard_ok = [], False
@@ -9429,7 +9429,7 @@ async function loadHours(d, go){
       '</td><td class="mut">' + esc(x.how || '') + '</td></tr>').join('') ||
       '<tr><td colspan="10" class="mut">ไม่มีข้อมูลชั่วโมงขับ</td></tr>') +
     '</tbody></table></div>' +
-    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม (ไม่กลับลาน = จบตอนจอดพักครบ 8 ชม.) · ไป 2 คน = ได้ชั่วโมงทำงานทั้งคู่ · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังอ่านไฟล์ เข้าออกลาน พขร. ไม่ได้ — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
+    '<p class="tipd">ชั่วโมงขับ = รถวิ่งจริง · นับเป็นรอบ ไม่ตัดเที่ยงคืน (วันที่ = วันที่เริ่มรอบ) · ชั่วโมงทำงาน = ออกลานประจำ (บางปะกง/ศรีราชา) → กลับเข้าลานเดิม (ไม่กลับลาน = จบตอนจอดพักครบ 8 ชม.) · ไป 2 คน = ได้ชั่วโมงทำงานทั้งคู่ · ไม่ได้เข้า/ออกลาน = ช่วงบัตรอยู่บนรถ (พักเกิน 8 ชม. = จบรอบ)' + (j.yard_ok ? '' : ' · ⚠ ยังอ่านแท็บ ชั่วโมงทำงาน (ไฟล์ข้อมูลรถ+พขร) ไม่ได้ — ตอนนี้นับจากบัตรทั้งหมด') + ' · แดง = เกิน 12 ชม. · ข้อมูลจากไฟล์ Master PTGL_Last_location แท็บ ช่วงเวลาขับ · กด 💾 = ลงชีตข้อมูลรถ+พขร 1 คอลัมน์ต่อวัน ช่อง = ขับ/ทำงาน (กดซ้ำ = อัปเดตคอลัมน์เดิม) · ลงทุกพื้นที่เสมอ · พื้นที่จับจากชื่อในแท็บข้อมูลพขร.</p></div>';
   box.querySelector('#hrsD').onchange = e => loadHours(e.target.value, true);
   box.querySelectorAll('[data-ar]').forEach(b => b.onclick = () => { box.dataset.ar = b.dataset.ar; loadHours(j.date, true); });
   box.querySelector('#hrsSave').onclick = async ev => {
