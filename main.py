@@ -5900,13 +5900,15 @@ def build_ready_report(date_iso: str, plan_rows: list, target: float, stored_row
         "by_area": [{"area": a,
                      "total": sum(1 for c in cars if (c["area"] or "ไม่ระบุ") == a),
                      "run": sum(1 for c in run if (c["area"] or "ไม่ระบุ") == a),
-                     "free": sum(1 for c in free + nodrv if (c["area"] or "ไม่ระบุ") == a),
+                     "free": sum(1 for c in free if (c["area"] or "ไม่ระบุ") == a),
+                     "nodriver": sum(1 for c in nodrv if (c["area"] or "ไม่ระบุ") == a),
                      "down": sum(1 for c in down if (c["area"] or "ไม่ระบุ") == a),
                      "trips": sum(c["trips"] for c in cars if (c["area"] or "ไม่ระบุ") == a)} for a in area_rows],
         "by_type": [{"vtype": t,
                      "total": sum(1 for c in cars if (c["vtype"] or "ไม่ระบุ") == t),
                      "run": sum(1 for c in run if (c["vtype"] or "ไม่ระบุ") == t),
-                     "free": sum(1 for c in free + nodrv if (c["vtype"] or "ไม่ระบุ") == t),
+                     "free": sum(1 for c in free if (c["vtype"] or "ไม่ระบุ") == t),
+                     "nodriver": sum(1 for c in nodrv if (c["vtype"] or "ไม่ระบุ") == t),
                      "down": sum(1 for c in down if (c["vtype"] or "ไม่ระบุ") == t),
                      "trips": sum(c["trips"] for c in cars if (c["vtype"] or "ไม่ระบุ") == t)}
                     for t in sorted({c["vtype"] or "ไม่ระบุ" for c in cars})],
@@ -5953,13 +5955,13 @@ def _ready_merge(reps: list) -> dict:
         out = {}
         for r in reps:
             for g in r[key]:
-                e = out.setdefault(g[name], {name: g[name], "total": 0, "run": 0, "free": 0, "down": 0, "trips": 0})
+                e = out.setdefault(g[name], {name: g[name], "total": 0, "run": 0, "free": 0, "nodriver": 0, "down": 0, "trips": 0})
                 e["total"] = max(e["total"], g["total"])
-                for k in ("run", "free", "down"):
-                    e[k] += g[k] / n
+                for k in ("run", "free", "nodriver", "down"):
+                    e[k] += g.get(k, 0) / n
                 e["trips"] += g["trips"]
         for e in out.values():
-            for k in ("run", "free", "down"):
+            for k in ("run", "free", "nodriver", "down"):
                 e[k] = round(e[k], 1)
         return sorted(out.values(), key=lambda e: e[name])
 
@@ -8161,7 +8163,7 @@ function rowsChart(items, nameKey){
   if(!items.length) return '<div class="empty">ไม่มีข้อมูล</div>';
   const mx = Math.max(...items.map(i => i.total));
   return '<div class="rows">' + items.map(i => {
-    const segs = [['run', i.run], ['idle', i.free], ['down', i.down]], fb = {t: 'c'};
+    const segs = [['run', i.run], ['free', i.free], ['nodriver', i.nodriver || 0], ['down', i.down]], fb = {t: 'c'};   // แยกเหมือนการ์ดบนสุด: วิ่งงาน / ว่างงาน / ไม่มีคนขับ / ไม่พร้อมใช้
     fb[nameKey] = i[nameKey];
     return '<div class="rw"><div class="rn"' + fattr(fb) + '>' + esc(i[nameKey]) + '<small>รถ ' + i.total + ' คัน</small></div>' +
       '<div><div style="width:' + (i.total / mx * 100) + '%">' + stack(segs, K, i.total, i[nameKey] + ' · รถ ' + i.total + ' คัน', true, fb) + '</div></div>' +
