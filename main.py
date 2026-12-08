@@ -8043,20 +8043,20 @@ READY_HTML = """<!doctype html>
     <section class="panel c5"><div class="ph"><h3>เที่ยวต่อวัน เทียบเป้า</h3><div class="legend"><span><i class="key" style="background:var(--trip)"></i>เที่ยว</span><span><i class="key" style="background:var(--goal);height:2px;width:14px;border-radius:0"></i>เป้า</span></div></div>
       <p class="desc">นับเที่ยวจาก “เลข JOB” ในแผนงาน (หลาย drop ในเที่ยวเดียวกัน = 1 เที่ยว · โหลดเก็บนับเป็นงาน ยกเลิกไม่นับ) · เป้า = เป้าเที่ยวต่อคัน × รถพร้อมใช้</p>
       <div class="chart" id="cTrips"></div></section>
-    <section class="panel c6"><div class="ph"><h3>แยกตามพื้นที่ประจำรถ</h3></div>
+    <section class="panel c6"><div class="ph"><h3>แยกตามพื้นที่ประจำรถ</h3><span class="s2 dsub"></span></div>
       <p class="desc">ความยาวแท่ง = จำนวนรถของพื้นที่ · ตัวเลขขวา = เที่ยวที่วิ่ง</p><div id="cArea"></div></section>
-    <section class="panel c6"><div class="ph"><h3>แยกตามประเภทรถ</h3></div>
+    <section class="panel c6"><div class="ph"><h3>แยกตามประเภทรถ</h3><span class="s2 dsub"></span></div>
       <p class="desc">ดูว่ารถขนาดไหนยังว่าง รับงานเพิ่มได้</p><div id="cType"></div></section>
-    <section class="panel c6"><div class="ph"><h3>รถไม่พร้อมใช้</h3><span class="s2" id="downSub"></span></div>
+    <section class="panel c6"><div class="ph"><h3>รถไม่พร้อมใช้</h3><span class="s2 dsub" style="font-weight:700;color:var(--ink,#111)"></span><span class="s2" id="downSub"></span></div>
       <p class="desc">แยกตามรหัสที่ลงในชีตของวันนั้น</p><div id="cDown"></div></section>
-    <section class="panel c6"><div class="ph"><h3>พนักงานขับรถ</h3><span class="s2" id="pplSub"></span></div>
+    <section class="panel c6"><div class="ph"><h3>พนักงานขับรถ</h3><span class="s2 dsub" style="font-weight:700;color:var(--ink,#111)"></span><span class="s2" id="pplSub"></span></div>
       <p class="desc">มีงาน = มีชื่อในแผนงานของวันนั้น · ไม่พร้อม = ลา / หยุด / อบรม ฯลฯ ตามชีต</p><div id="cPpl"></div></section>
-    <section class="panel c12" id="carsP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายคัน</h3><span class="s2" id="rowSub"></span></div>
+    <section class="panel c12" id="carsP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายคัน</h3><span class="s2 dsub" style="font-weight:700;color:var(--ink,#111)"></span><span class="s2" id="rowSub"></span></div>
       <div class="chips" id="carChips"></div>
       <span class="grow"></span><input type="search" id="q" placeholder="ค้นหา เบอร์รถ / ทะเบียน / สถานะ" style="min-width:240px"></div>
       <div class="tw"><table><thead id="carsH"><tr><th data-k="car">เบอร์รถ</th><th data-k="area">พื้นที่</th><th data-k="vtype">ประเภท</th><th class="m-hide" data-k="plate">ทะเบียน</th><th data-k="kind">สถานะ</th><th data-k="why">เหตุผล</th><th data-k="idle_n" id="idleH" hidden title="วันที่รถไม่ได้วิ่งงาน · ขาว = ว่าง · เหลือง = ไม่มีคนขับ · แดง = ไม่พร้อม">วันที่ไม่มีงาน</th><th class="n" data-k="trips">เที่ยว</th><th class="n" data-k="drops">Drop</th></tr></thead>
         <tbody id="rows"></tbody></table></div></section>
-    <section class="panel c12" id="pplP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายชื่อ พขร.</h3><span class="s2" id="pSub"></span></div>
+    <section class="panel c12" id="pplP" data-nosnap="1"><div class="tools"><div class="ph" style="margin:0"><h3>รายชื่อ พขร.</h3><span class="s2 dsub" style="font-weight:700;color:var(--ink,#111)"></span><span class="s2" id="pSub"></span></div>
       <div class="chips" id="pplChips"></div></div>
       <div class="tw" style="max-height:360px"><table><thead id="pplH"><tr><th data-k="name">ชื่อ-สกุล</th><th data-k="kind">สถานะ</th><th data-k="why">เหตุผล</th><th class="n" data-k="trips">เที่ยว</th></tr></thead>
         <tbody id="prows"></tbody></table></div></section>
@@ -8220,6 +8220,7 @@ function render(){
     tip: d => tipHtml(thaiDate(d.date), [['var(--trip)', 'เที่ยว', n(d.trips)], ['var(--goal)', 'เป้า', d.goal ? n(d.goal) : '–'],
       ['', d.goal ? (d.trips >= d.goal ? 'ถึงเป้า' : 'ขาด') : '', d.goal ? (d.trips >= d.goal ? '✓' : n(d.goal - d.trips)) : '']])});
 
+  document.querySelectorAll('.dsub').forEach(x => { x.textContent = rangeText() + avg; });   // กำกับวันที่ (หลายวัน = เฉลี่ยต่อวัน)
   document.getElementById('cArea').innerHTML = rowsChart(r.by_area, 'area');
   document.getElementById('cType').innerHTML = rowsChart(r.by_type, 'vtype');
   document.getElementById('cDown').innerHTML = bars(perDay(c.down_by), c.total, cu, {t: 'c'});
