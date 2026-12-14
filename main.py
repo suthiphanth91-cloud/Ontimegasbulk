@@ -4145,7 +4145,7 @@ def build_ontime_report(rows: list, d_from: str, d_to: str, f: dict) -> dict:
             continue
         if f.get("origin") and origin != f["origin"]:
             continue
-        if f.get("vtype") and vt != f["vtype"]:
+        if f.get("vtype") and vt not in f["vtype"].split("|"):         # เลือกได้หลายประเภท (คั่นด้วย |) เช่น 08 Tons|10 Tons
             continue
         if f.get("car") and car != f["car"]:
             continue
@@ -7181,6 +7181,10 @@ REPORT_HTML = """<!doctype html>
   main.busy{opacity:.55;pointer-events:none}
   .fbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
   .fbar .lbl{font-size:14px;color:var(--mut);margin-right:2px}
+  .msel{position:relative}.msel summary{list-style:none;cursor:pointer;font-size:15px;padding:7px 28px 7px 10px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--ink);white-space:nowrap}
+  .msel summary::after{content:"▾";position:absolute;right:10px;top:8px;color:var(--mut)}.msel summary::-webkit-details-marker{display:none}
+  .msel .mlist{position:absolute;z-index:30;top:calc(100% + 4px);left:0;min-width:100%;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:6px;box-shadow:0 6px 18px rgba(0,0,0,.12)}
+  .msel .mlist label{display:flex;gap:8px;align-items:center;padding:5px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;font-size:14px}.msel .mlist label:hover{background:var(--line)}
   .chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:14px;min-height:4px}
   .chip{font:inherit;font-size:14px;font-weight:600;border-radius:999px;padding:4px 10px;border:1px solid var(--line);background:var(--card);color:var(--ink2);cursor:pointer}
   .chip.f{background:#eaf1fe;border-color:#bfd5fb;color:#1d4ed8}
@@ -7514,7 +7518,7 @@ REPORT_HTML = """<!doctype html>
   <div class="fbar" data-nosnap="1">
     <span class="lbl">ตัวกรอง</span>
     <select id="fOrigin"><option value="">ต้นทาง: ทั้งหมด</option></select>
-    <select id="fVtype"><option value="">ประเภทรถ: ทั้งหมด</option></select>
+    <details class="msel" id="fVtypeD"><summary id="fVtypeS">ประเภทรถ: ทั้งหมด</summary><div class="mlist" id="fVtypeL"></div></details>
     <select id="fCar"><option value="">เบอร์รถ: ทั้งหมด</option></select>
     <select id="fDrop"><option value="">Drop: ทั้งหมด</option></select>
     <select id="fStatus"><option value="">On Time: ทั้งหมด</option><option value="PASS">PASS</option><option value="Delay">Delay</option></select>
@@ -7556,7 +7560,21 @@ REPORT_HTML = """<!doctype html>
 <script>
 let REP = null;
 const XF = {dest: '', cls: '', jtype: '', why: '', fix: ''};
-const SELMAP = {origin: 'fOrigin', vtype: 'fVtype', car: 'fCar', drop: 'fDrop', status: 'fStatus'};
+const SELMAP = {origin: 'fOrigin', car: 'fCar', drop: 'fDrop', status: 'fStatus'};
+let VSEL = new Set(), VALL = [];                                     // ประเภทรถ: เลือกได้หลายอัน (เช่น 08 Tons + 10 Tons)
+function drawV(){
+  const s = document.getElementById('fVtypeS'), L = document.getElementById('fVtypeL');
+  s.textContent = 'ประเภทรถ: ' + (VSEL.size ? [...VSEL].join(' + ') : 'ทั้งหมด');
+  const all = VALL.concat([...VSEL].filter(v => VALL.indexOf(v) < 0));
+  L.innerHTML = all.map(v => '<label><input type="checkbox" value="' + esc(v) + '"' + (VSEL.has(v) ? ' checked' : '') + '> ' + esc(v) + '</label>').join('') +
+    (VSEL.size ? '<label style="color:var(--mut)"><input type="checkbox" data-all="1"> ล้าง = ทั้งหมด</label>' : '');
+}
+document.addEventListener('change', e => {
+  const c = e.target.closest('#fVtypeL input'); if(!c) return;
+  if(c.dataset.all) VSEL.clear(); else if(c.checked) VSEL.add(c.value); else VSEL.delete(c.value);
+  drawV(); load(true);
+});
+document.addEventListener('click', e => { const d = document.getElementById('fVtypeD'); if(d && d.open && !d.contains(e.target)) d.open = false; });
 const FNAME = {origin: 'ต้นทาง', vtype: 'ประเภทรถ', car: 'เบอร์รถ', drop: 'Drop', status: 'On Time', jtype: 'ประเภทงาน', why: 'สาเหตุ On Time', fix: 'สาเหตุแก้ไขงาน', dest: 'ปลายทาง', cls: 'สาย'};
 const CLS = [['สายใกล้', '#1baf7a'], ['สายกลาง', '#eda100'], ['สายไกล', '#6250d6'], ['ไม่ทราบระยะ', 'var(--o0)']];
 const CAT = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948'];   // ชุดสีที่ผ่านการตรวจตาบอดสี (ลำดับคงที่)
@@ -7571,8 +7589,9 @@ function cm(v){ return v == null ? null : Math.ceil(Number(v) - 1e-9) + 0; }    
 function num(v, d){ if(v == null) return '–'; if(d == null) return cm(v).toLocaleString('en-US'); return Number(v).toLocaleString('en-US', {maximumFractionDigits: d}); }
 function sub2(what, v){ return what + (hm(v) ? ' · ' + hm(v) : ''); }
 function hm(v){ if(v == null) return ''; const m = cm(v); return m >= 60 ? '≈ ' + Math.floor(m / 60) + ' ชม. ' + (m % 60) + ' นาที' : ''; }
-function getF(k){ return SELMAP[k] ? document.getElementById(SELMAP[k]).value : XF[k]; }
+function getF(k){ return k === 'vtype' ? [...VSEL].join('|') : SELMAP[k] ? document.getElementById(SELMAP[k]).value : XF[k]; }
 function setF(k, v){
+  if(k === 'vtype'){ VSEL = new Set(v ? v.split('|') : []); drawV(); return; }
   if(SELMAP[k]){
     const el = document.getElementById(SELMAP[k]);
     if(v && ![...el.options].some(o => o.value === v)){ const o = document.createElement('option'); o.value = v; o.textContent = v; el.appendChild(o); }
@@ -7605,7 +7624,7 @@ async function load(keepFilters, fresh){
     if(!r.ok){ let m = 'HTTP ' + r.status; try{ m = (await r.json()).detail || m; }catch(e){} throw new Error(m); }
     REP = await r.json();
     if(!keepFilters){
-      fill('fOrigin', REP.filters.origins, 'ต้นทาง'); fill('fVtype', REP.filters.vtypes, 'ประเภทรถ');
+      fill('fOrigin', REP.filters.origins, 'ต้นทาง'); VALL = REP.filters.vtypes || []; drawV();
       fill('fCar', REP.filters.cars, 'เบอร์รถ'); fill('fDrop', REP.filters.drops, 'Drop');
     }
     render();
@@ -7616,7 +7635,7 @@ async function load(keepFilters, fresh){
 function renderActive(){
   const keys = Object.keys(FNAME).filter(k => getF(k));
   document.getElementById('active').innerHTML = keys.length ?
-    keys.map(k => '<button class="chip f" data-clr="' + k + '">' + FNAME[k] + ': ' + esc(getF(k)) + '  ✕</button>').join('') +
+    keys.map(k => '<button class="chip f" data-clr="' + k + '">' + FNAME[k] + ': ' + esc(getF(k).split('|').join(' + ')) + '  ✕</button>').join('') +
     '<button class="chip" data-clr="*">ล้างตัวกรองทั้งหมด</button>' : '';
 }
 function tile(label, value, unit, sub, extra, color, icon, delta){
@@ -7835,7 +7854,7 @@ function bars(el, list, label, val, unit, key, tip, color){
   const mx = Math.max.apply(null, list.map(val).concat([1])), sel = getF(key);
   document.getElementById(el).innerHTML = '<div class="bars">' + list.map(x => {
     const v = val(x);
-    return '<div class="brow' + (sel === label(x) ? ' on' : '') + '" style="--oc:' + color(x) + '" data-k="' + key + '" data-v="' + esc(label(x)) + '" data-tip="' + esc(tip(x)) + '">' +
+    return '<div class="brow' + (sel && sel.split('|').indexOf(label(x)) >= 0 ? ' on' : '') + '" style="--oc:' + color(x) + '" data-k="' + key + '" data-v="' + esc(label(x)) + '" data-tip="' + esc(tip(x)) + '">' +
       '<div class="blab"><i></i>' + esc(label(x)) + '</div><div class="btrack"><div class="bfill" style="width:' + Math.max(0.5, v / mx * 100) + '%"></div></div>' +
       '<div class="bval"><b>' + num(v) + '</b>' + unit + '</div></div>';
   }).join('') + '</div>';
@@ -7870,6 +7889,7 @@ document.getElementById('main').addEventListener('click', e => {
   const t = e.target.closest('[data-k]');
   if(!t) return;
   const k = t.dataset.k, v = t.dataset.v;
+  if(k === 'vtype'){ if(VSEL.has(v)) VSEL.delete(v); else VSEL.add(v); drawV(); load(true); return; }   // คลิกแท่งประเภทรถ = เพิ่ม/เอาออก
   setF(k, getF(k) === v ? '' : v); load(true);
 });
 document.querySelectorAll('#presets button').forEach(b => { b.onclick = () => {
@@ -7900,7 +7920,7 @@ document.getElementById('snap').onclick = async () => {
   const keys = Object.keys(FNAME).filter(k => getF(k));
   const cap = document.createElement('div'); cap.className = 'snapcap';
   const rng = REP.from === REP.to ? dmy(REP.from) : dmy(REP.from) + ' – ' + dmy(REP.to);
-  cap.innerHTML = '<b>รายงาน On Time PTGLG · ' + rng + '</b><span>' + (keys.length ? 'กรอง: ' + keys.map(k => FNAME[k] + ' ' + esc(getF(k))).join(' · ') + ' · ' : '') +
+  cap.innerHTML = '<b>รายงาน On Time PTGLG · ' + rng + '</b><span>' + (keys.length ? 'กรอง: ' + keys.map(k => FNAME[k] + ' ' + esc(getF(k).split('|').join(' + '))).join(' · ') + ' · ' : '') +
     'แคปเมื่อ ' + new Date().toLocaleString('th-TH', {dateStyle: 'short', timeStyle: 'short'}) + '</span>';
   main.insertBefore(cap, main.firstChild);
   const hide = [...main.querySelectorAll('[data-nosnap]')].filter(e => !e.hidden);   // ซ่อนจริงระหว่างแคป ไม่งั้นรูปมีที่ว่างเท่าความสูงตาราง
@@ -7926,7 +7946,7 @@ document.getElementById('snap').onclick = async () => {
   }
 };
 ['dFrom', 'dTo'].forEach(id => { document.getElementById(id).onchange = () => { markPreset(); load(); }; });
-['fOrigin', 'fVtype', 'fCar', 'fDrop', 'fStatus'].forEach(id => { document.getElementById(id).onchange = () => load(true); });
+['fOrigin', 'fCar', 'fDrop', 'fStatus'].forEach(id => { document.getElementById(id).onchange = () => load(true); });
 document.getElementById('q').oninput = () => { if(REP) drawRows(); };
 // ── รีเฟรชอัตโนมัติทุก 30 นาที: เปิดทิ้งไว้ก็ได้ข้อมูลใหม่เอง (ตัวกรอง/ช่วงวันที่ที่เลือกยังอยู่) ──
 // แท็บที่ซ่อนอยู่ไม่โหลด (ประหยัดโควตาชีต) กลับมาที่แท็บแล้วถ้าเลยเวลา โหลดทันที
