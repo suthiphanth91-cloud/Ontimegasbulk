@@ -4780,21 +4780,37 @@ def _drive_hours(date_iso: str) -> dict:
                         rounds.extend(r for r in split_rest(pl, t0, t1, "ลาน " + area)
                                       if any(y[1] > r["t0"] and y[0] < (r["t1"] or now_ms) for y in st)
                                       or (card in cs and day_of(r["t0"]) in my))
-        if not any(day_of(r["t0"]) == date_iso for r in rounds):
-            yard = list(rounds)
-            cur = None                                 # ไม่มีรอบลานที่เริ่มวันนี้ → รอบจากบัตร (พักเกิน 8 ชม. = จบรอบ)
-            for s0, s1, mins, pl, op in st:
-                if any(r["t0"] <= s0 <= (r["t1"] or now_ms) for r in yard):
-                    continue
-                if cur and (s0 - cur["e"]) / 60000 < DRV_ROUND_GAP:
-                    cur["e"] = max(cur["e"], s1); cur["open"] = cur["open"] or op
-                else:
-                    cur = {"t0": s0, "e": s1, "open": op, "how": "บัตร"}
-                    rounds.append(cur)
-            for r in rounds:
-                if r.get("how") == "บัตร":
-                    r["t1"] = None if r["open"] else r["e"]
-                    r["last"] = r["e"]
+        # รอบจากบัตร (ช่วงที่ไม่อยู่ในรอบลาน · พักเกิน 8 ชม. = จบรอบ) — สร้างเหมือนกันทุกวันที่เลือก ไม่ขึ้นกับวันที่
+        yard = list(rounds)
+        cur = None
+        for s0, s1, mins, pl, op in st:
+            if any(r["t0"] <= s0 <= (r["t1"] or now_ms) for r in yard):
+                continue
+            if cur and (s0 - cur["e"]) / 60000 < DRV_ROUND_GAP:
+                cur["e"] = max(cur["e"], s1); cur["open"] = cur["open"] or op
+            else:
+                cur = {"t0": s0, "e": s1, "open": op, "how": "บัตร"}
+                rounds.append(cur)
+        for r in rounds:
+            if r.get("how") == "บัตร":
+                r["t1"] = None if r["open"] else r["e"]
+                r["last"] = r["e"]
+        # รวมรอบที่เวลาทับกัน (รอบบัตรล้นเข้ารอบลาน / หลายคันพร้อมกัน) → เวลาเดียวกันนับครั้งเดียว · รวม 7 วันไม่มีทางเกิน 168 ชม.
+        endof = lambda r: r["t1"] or (r.get("last") if r["how"] == "บัตร" and not r.get("open") else None) or now_ms
+        merged = []
+        for r in sorted(rounds, key=lambda r: r["t0"]):
+            if merged and r["t0"] < endof(merged[-1]):
+                m = merged[-1]
+                op_ = (m["t1"] is None and endof(m) == now_ms) or (r["t1"] is None and endof(r) == now_ms)
+                e_ = max(endof(m), endof(r))
+                if m["how"] == "บัตร" and r["how"] != "บัตร":
+                    m["how"] = r["how"]
+                m["t1"] = None if op_ else e_
+                m["last"] = e_
+                m["open"] = op_ and m["how"] == "บัตร"
+            else:
+                merged.append(dict(r))
+        rounds = merged
         mine = sorted([r for r in rounds if day_of(r["t0"]) == date_iso], key=lambda r: r["t0"])
         if not mine:
             continue
@@ -4822,7 +4838,7 @@ def _drive_hours(date_iso: str) -> dict:
     for y in out:
         t = (tp.get(nmk(y["name"])) or {}).get(date_iso, [])
         y["trips"] = len(t)
-        y["trip_s"] = " · ".join(", ".join(z["dest"]) + (f" ({round(z['km'])} กม.)" if z["km"] else "") for z in t)
+        y["trip_s"] = " · ".join(_trip_text(z) for z in t)
     out.sort(key=lambda y: -y["work"])
     return {"date": date_iso, "days": sorted(days, reverse=True), "people": out, "yard_ok": yard_ok}
 
@@ -4853,6 +4869,7 @@ def _plan_trips(days: list) -> dict:
             continue
         job = _cell(r, 1) or f"{car}|{day}|{i}"
         km = (dist.get(dest) or {}).get(_cell(r, PLAN_SOURCE))
+        tt = [x for x in (_rep_dt(_cell(r, c_)) for c_ in (PLAN_YARD, PLAN_LOAD_IN, PLAN_LOAD_OUT, PLAN_DEPART, PLAN_ARRIVE, PLAN_LEAVE)) if x]
         for c in (PLAN_DRIVER, PLAN_DRIVER2):
             nm = _cell(r, c)
             if not nm or nm in _NO_PERSON:
@@ -4863,9 +4880,26 @@ def _plan_trips(days: list) -> dict:
                 if dest and dest not in t["dest"]:
                     t["dest"].append(dest)
                 t["km"] = max(t["km"] or 0, km or 0) or None
+                t["tt"] += tt
             else:
-                lst.append({"job": job, "dest": [dest] if dest else [], "km": km, "car": car, "origin": _cell(r, PLAN_SOURCE)})
+                lst.append({"job": job, "dest": [dest] if dest else [], "km": km, "car": car, "origin": _cell(r, PLAN_SOURCE), "tt": list(tt)})
+    for per in out.values():
+        for lst in per.values():
+            for t in lst:
+                tt = t.pop("tt")
+                a_, b_ = (min(tt), max(tt)) if tt else (None, None)
+                t["min"] = round((b_ - a_).total_seconds() / 60) if a_ and b_ > a_ else 0
+                t["span"] = (a_.strftime("%d/%m %H:%M") + " – " + b_.strftime("%d/%m %H:%M")) if t["min"] else ""
+                t["ndays"] = (b_.date() - a_.date()).days + 1 if t["min"] else 0
     return out
+
+
+def _trip_text(t: dict) -> str:
+    """ทริปเดียว → "ขอนแก่น (450 กม.) ⏱ 26:10 ข้าม 2 วัน 08/12 06:00 – 09/12 08:10" """
+    x = ", ".join(t["dest"]) + (f" ({round(t['km'])} กม.)" if t["km"] else "")
+    if t.get("min"):
+        x += f" ⏱ {_hm(t['min'])}" + (f" ข้าม {t['ndays']} วัน" if t["ndays"] > 1 else "") + f" {t['span']}"
+    return x
 
 
 DRV_WEEK_CAP = 72 * 60          # เพดานชั่วโมงทำงานต่อ 7 วัน (นาที) — ผู้ใช้ 2026-12-07
@@ -4915,7 +4949,8 @@ def plan_drive_week(end: str = ""):
             tp = (trips.get(k) or {}).get(days[i], [])
             cells.append({"work": y["work"][i], "drive": y["drive"][i], "code": c, "desc": desc, "down": down,
                           "trips": len(tp), "km": round(sum(t["km"] or 0 for t in tp)),
-                          "dest": " · ".join(", ".join(t["dest"]) + (f" ({round(t['km'])} กม.)" if t["km"] else "") for t in tp)})
+                          "trip_min": sum(t["min"] for t in tp), "trip_days": max([t["ndays"] for t in tp] or [0]),
+                          "dest": " · ".join(_trip_text(t) for t in tp)})
         tw, worked = sum(y["work"]), sum(1 for m in y["work"] if m > 0)
         flags = (["over"] if tw > DRV_WEEK_CAP else []) + (["nooff"] if worked >= 7 else []) + (["clash"] if clash else [])
         out.append({"name": y["name"], "area": y["area"] or area_of.get(k, ""), "cells": cells, "work": tw, "drive": sum(y["drive"]),
@@ -9587,21 +9622,25 @@ async function loadWeek(end, AR){
   const list = j.people.filter(x => (!AR || x.area === AR) && (x.work || x.off || x.leave || x.trips));
   const FL = {over: ['🔴 เกิน 72 ชม.', '#b91c1c'], nooff: ['🟠 ไม่ได้หยุด 7 วัน', '#c2410c'], clash: ['🟠 ทำงานแต่ชีตลงหยุด/ลา', '#c2410c']};
   const cell = c => c.down ? '<td style="background:#fee2e2;color:#991b1b;font-weight:700" title="' + esc(c.desc) + (c.work ? ' — แต่มีชั่วโมงทำงาน ' + hm(c.work) : '') + '">' + esc(c.desc || c.code) + (c.work ? '<br><small>⚠ ' + hm(c.work) + '</small>' : '') + '</td>'
-    : c.work || c.trips ? '<td' + (c.work > 720 ? ' style="color:#b91c1c;font-weight:700"' : '') + ' title="ขับ ' + hm(c.drive) + (c.dest ? ' · งาน: ' + esc(c.dest) : '') + '">' + (c.work ? hm(c.work) : '–') +
-        (c.trips ? '<br><small style="color:#475569;font-weight:400">🚚' + c.trips + (c.km ? ' · ' + c.km + ' กม.' : '') + '</small>' : '') + '</td>'
+    : c.work || c.trips ? '<td style="text-align:left;line-height:1.35;white-space:nowrap" title="' + (c.dest ? 'งาน: ' + esc(c.dest) : 'ไม่มีงานในแผน') + '">' +
+        '<div' + (c.work > 720 ? ' style="color:#b91c1c;font-weight:700"' : '') + '>ทำงาน <b>' + (c.work ? hm(c.work) : '–') + '</b></div>' +
+        '<div style="color:#475569">ขับ ' + hm(c.drive) + '</div>' +
+        '<div style="color:#475569">🚚 ' + (c.trips ? c.trips + ' ทริป' + (c.km ? ' · ' + c.km + ' กม.' : '') : '–') + '</div>' +
+        (c.trip_min ? '<div style="color:' + (c.trip_days > 1 ? '#b45309;font-weight:600' : '#475569') + '">⏱ ทริป ' + hm(c.trip_min) + (c.trip_days > 1 ? ' (ข้าม ' + c.trip_days + ' วัน)' : '') + '</div>' : '') +
+        (c.work > 1440 ? '<div style="color:#b91c1c;font-size:11px">⚠ ไม่ได้พัก 8 ชม.</div>' : '') + '</td>'
     : '<td class="mut">' + (c.code ? esc(c.code) : '–') + '</td>';
   const bar = x => { const p = Math.min(100, Math.round(x.work / j.cap * 100)), col = x.work > j.cap ? '#dc2626' : x.work > j.cap * 0.85 ? '#f59e0b' : '#16a34a';
     return '<td style="min-width:130px"><b' + (x.work > j.cap ? ' style="color:#b91c1c"' : '') + '>' + esc(x.work_s) + '</b> <small class="mut">/ 72</small><div style="height:6px;background:var(--line);border-radius:4px;margin-top:3px"><div style="width:' + p + '%;height:6px;border-radius:4px;background:' + col + '"></div></div></td>'; };
   const nOver = list.filter(x => x.flags.indexOf('over') >= 0).length, nNo = list.filter(x => x.flags.indexOf('nooff') >= 0).length;
   wk.innerHTML = '<div class="bx"><h4 style="margin:6px 0">📅 สรุป 7 วันย้อนหลัง ' + esc(dd(j.days[0]) + '/' + j.days[0].slice(5, 7) + ' – ' + dd(j.days[6]) + '/' + j.days[6].slice(5, 7)) + (AR ? ' · ' + esc(AR) : '') +
     ' <small class="mut">' + list.length + ' คน · <b style="color:#b91c1c">เกิน 72 ชม. ' + nOver + '</b> · <b style="color:#c2410c">ไม่ได้หยุด ' + nNo + '</b></small></h4>' +
-    '<div class="tw"><table><thead><tr><th class="nm">ชื่อ-สกุล</th><th>พื้นที่</th>' + j.days.map(d => '<th>' + esc(dd(d)) + '</th>').join('') + '<th>รวมทำงาน</th><th>ขับรวม</th><th>เที่ยว / กม.</th><th>หยุด</th><th>ผล</th></tr></thead><tbody>' +
-    (list.map(x => '<tr><td class="nm">' + esc(x.name) + '</td><td>' + esc(x.area || '–') + '</td>' + x.cells.map(cell).join('') + bar(x) + '<td>' + esc(x.drive_s) + '</td><td>' + (x.trips ? x.trips + ' เที่ยว' + (x.km ? '<br><small class="mut">' + x.km.toLocaleString() + ' กม.</small>' : '') : '–') + '</td>' +
+    '<div class="tw"><table><thead><tr><th class="nm">ชื่อ-สกุล</th><th>พื้นที่</th>' + j.days.map(d => '<th>' + esc(dd(d)) + '</th>').join('') + '<th>รวมชั่วโมงทำงาน</th><th>รวมชั่วโมงขับ</th><th>รวมทริป</th><th>หยุด</th><th>ผล</th></tr></thead><tbody>' +
+    (list.map(x => '<tr><td class="nm">' + esc(x.name) + '</td><td>' + esc(x.area || '–') + '</td>' + x.cells.map(cell).join('') + bar(x) + '<td><b>' + esc(x.drive_s) + '</b></td><td>' + (x.trips ? '<b>' + x.trips + ' ทริป</b>' + (x.km ? '<br><small class="mut">' + x.km.toLocaleString() + ' กม.</small>' : '') : '–') + '</td>' +
       '<td>' + x.off + ' วัน' + (x.leave ? ' <small class="mut">(+ลา/อื่น ' + x.leave + ')</small>' : '') + '</td>' +
       '<td>' + (x.flags.map(f => '<div style="color:' + FL[f][1] + ';font-weight:700;white-space:nowrap">' + FL[f][0] + '</div>').join('') || '<span style="color:#16a34a">✅ ปกติ</span>') + '</td></tr>').join('') ||
       '<tr><td colspan="14" class="mut">ไม่มีข้อมูล</td></tr>') + '</tbody></table></div>' +
     '<p class="tipd">ช่องวัน = ชั่วโมงทำงานของรอบที่เริ่มวันนั้น (ชี้ดูชั่วโมงขับ) · ช่องแดง = ตารางสถานะ ข้อมูลพขร ลงว่า หยุด/ลา/อบรม ฯลฯ · หยุด = นับรหัสที่เป็น “หยุด” · ' +
-    '🚚 = เที่ยวในแผนงานวันนั้น (ชี้ดูปลายทาง · กม. จากแท็บข้อมูลปลายทาง) — รถสายยาวชั่วโมงสูงจะเห็นเหตุผล · รวมทำงานเทียบ 72 ชม. (เขียว / เหลือง ≥ 85% / แดง เกินเพดาน) · เรียงคนที่มีเรื่องขึ้นก่อน · ข้อมูลบัตรย้อนหลังได้ 7 วัน' + (j.status_ok ? '' : ' · ⚠ อ่านตารางสถานะ ข้อมูลพขร ไม่ได้ — ยังไม่มีวันหยุด') + '</p></div>';
+    'แต่ละวัน: <b>ทำงาน</b> = ออกลาน→กลับลาน หรือช่วงบัตรอยู่บนรถ · <b>ขับ</b> = รถวิ่งจริง · <b>🚚 ทริป</b> = งานในแผนงานวันนั้น (ชี้ดูปลายทาง · กม. จากแท็บข้อมูลปลายทาง) · <b>⏱ ทริป</b> = เวลาทั้งทริปตามแผนงาน (เข้าลาน → ส่งเสร็จ) ทริปข้ามวันรวมให้ทั้งทริป นับที่วันของแผน · ⚠ ไม่ได้พัก 8 ชม. = รอบต่อเนื่องเกิน 24 ชม. (นับที่วันเริ่มรอบ) · รวมทำงานเทียบ 72 ชม. (เขียว / เหลือง ≥ 85% / แดง เกินเพดาน) · เรียงคนที่มีเรื่องขึ้นก่อน · ข้อมูลบัตรย้อนหลังได้ 7 วัน' + (j.status_ok ? '' : ' · ⚠ อ่านตารางสถานะ ข้อมูลพขร ไม่ได้ — ยังไม่มีวันหยุด') + '</p></div>';
 }
 async function loadDocs(){
   let box = document.getElementById('depotBox');
