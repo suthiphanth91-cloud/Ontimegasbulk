@@ -334,7 +334,7 @@ def _users() -> dict:
 
 def _need_perm(path: str) -> str:
     """หน้า/API นี้ต้องมีสิทธิ์อะไร: key ของหน้าใน PAGES / "" (ทุกคน) / admin (ผู้ดูแล: ตั้งค่า, จัดการผู้ใช้ ฯลฯ)"""
-    if path in ("/logout", "/favicon.ico"):
+    if path in ("/logout", "/favicon.ico", "/manual"):         # คู่มือ: ทุกคนที่ล็อกอินเปิดได้
         return ""
     page = next((p["key"] for p in PAGES if p["path"] == path), None) or EXTRA_PAGES.get(path)
     if page:
@@ -666,6 +666,7 @@ def _nav(html: str, request: Request) -> str:
         menu += (f'  <details class="mg" data-g="{gi}" open><summary class="menu mgh{" in" if any(u == here for u, _ in ok) else ""}">{title}</summary>\n'
                  + "".join(link(u, t + ('<span class="subtg" title="ซ่อน/แสดงเมนูย่อย">▾</span>' if u == MENU_SUB2_PARENT else ""), "menu sub" + (" sub2" if u in MENU_SUB2 else "")) for u, t in ok) + '  </details>\n')
     menu += "".join(link(u, t) for u, t in ADMIN_MENU if "admin" in perms)
+    menu += link("/manual", "📖 คู่มือ")
     menu += _MENU_EXTRA
     if "plan" in perms:
         menu += _SEARCH_HTML
@@ -6504,9 +6505,9 @@ def _sheet_check(name: str, sid: str, need_edit: bool, use: str, tabs: list, opt
         out["error"] = "ยังไม่ได้ตั้งค่า"
         return out
     try:
-        sh = _gc().open_by_key(sid)
+        sh = _with_retry(lambda: _gc().open_by_key(sid))           # 429 = โควตาต่อนาทีเต็มชั่วคราว → รอแล้วลองใหม่
         out["title"] = sh.title
-        have = {w.title for w in sh.worksheets()}
+        have = {w.title for w in _with_retry(sh.worksheets)}
         has = lambda t: t in have or any(h.startswith(t + "_") for h in have)   # ChaseLog = แท็บรายวัน ChaseLog_dd.mm.yyyy
         out["tabs"] = [t for t in tabs if has(t)]
         out["missing"] = [t for t in tabs if not has(t)]
@@ -6515,7 +6516,8 @@ def _sheet_check(name: str, sid: str, need_edit: bool, use: str, tabs: list, opt
         out["ok"] = True
     except gspread.exceptions.APIError as e:
         code = getattr(getattr(e, "response", None), "status_code", 0)
-        out["error"] = {403: "ไม่ได้แชร์ไฟล์ให้บัญชีของเว็บ", 404: "ไม่พบไฟล์ (ลิงก์ผิด หรือไฟล์ถูกลบ)"}.get(code, f"Google ตอบ {code}")
+        out["error"] = {403: "ไม่ได้แชร์ไฟล์ให้บัญชีของเว็บ", 404: "ไม่พบไฟล์ (ลิงก์ผิด หรือไฟล์ถูกลบ)",
+                        429: "Google จำกัดจำนวนครั้งต่อนาที (ไฟล์ไม่ได้เสีย) — รอ 1 นาทีแล้วกดตรวจใหม่"}.get(code, f"Google ตอบ {code}")
         return out
     except Exception as e:
         out["error"] = "ไม่พบกุญแจบัญชีของเว็บ" if isinstance(e, FileNotFoundError) else type(e).__name__
@@ -6544,7 +6546,7 @@ def sheets_health():
     ]
     if TMS_SHEET_ID:
         jobs.append(("TMS", TMS_SHEET_ID, False, "อ่านอย่างเดียว · ทริป TMS", [TMS_TAB], ()))
-    with ThreadPoolExecutor(6) as ex:
+    with ThreadPoolExecutor(2) as ex:                  # ทีละ 2 ไฟล์ — ยิงพร้อมกันหมดชนโควตาต่อนาทีของ Google (429)
         sheets = list(ex.map(lambda a: _sheet_check(*a), jobs))
     for x in sheets:
         x["id"] = bool(x["id"])                # ลิงก์ซ่อนไว้ — ดูได้ผ่าน /api/sheets-links (ต้องใส่รหัส) เท่านั้น
@@ -6651,6 +6653,20 @@ def sheets_links(p: LinksIn, request: Request):
 @app.get("/users", response_class=HTMLResponse, include_in_schema=False)
 def users_page(request: Request):
     return _nav(USERS_HTML, request)
+
+
+def _manual_html() -> str:
+    """หน้า 📖 คู่มือ — ใช้หัว/สไตล์เดียวกับหน้าผู้ใช้ (ทุกคนที่ล็อกอินเปิดได้)"""
+    head = USERS_HTML[:USERS_HTML.index("</style>") + len("</style>")].replace("จัดการผู้ใช้ — ", "คู่มือ — ")
+    return head + MANUAL_BODY
+
+
+MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">เปิดทั้งหมด</button><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=false)">ปิดทั้งหมด</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ)</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
+
+
+@app.get("/manual", response_class=HTMLResponse, include_in_schema=False)
+def manual_page(request: Request):
+    return _nav(_manual_html(), request)
 
 
 @app.get("/logout", include_in_schema=False)
