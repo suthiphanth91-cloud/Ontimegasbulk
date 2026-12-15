@@ -2439,7 +2439,8 @@ def plan_rows(date_str: str = Query(None, alias="date"), fresh: int = Query(0)):
         flag = (_cell(row, PLAN_STATUS) + " " + _cell(row, PLAN_DEST)).lower()
         cancelled = any(k in flag for k in CANCEL_KEYWORDS)
         out.append({"row": i + 1, "cells": cells, "cancelled": cancelled, "stored": STORED_WORD in flag,
-                    "status": _cell(row, PLAN_STATUS), "why": {f: _cell(row, c) for f, c in rc.items()}})
+                    "status": _cell(row, PLAN_STATUS), "why": {f: _cell(row, c) for f, c in rc.items()},
+                    "ot": _rep_ontime(_cell(row, PLAN_ONTIME).strip()) or "", "ot_m": _cell(row, PLAN_ONTIME_M)})
     edit_block = _write_block_reason("PLAN_EDIT_ENABLED")
     return {"date": target, "fetched_at": _thai_now().strftime("%H:%M:%S"),
             "sheet_read_at": read_at, "throttled": throttled,
@@ -9103,6 +9104,28 @@ async function load(fresh, quiet){
   render();
 }
 
+// ── การ์ด On Time ของวัน/คลังที่เลือก (ตัวเลขเดียวกับหน้ารายงาน On Time) ──
+let OT = {k: '', j: null, err: ''}, OTF = '';            // OTF = กรองตารางตาม On Time (Delay / PASS / nowhy = Delay ที่ยังไม่ใส่สาเหตุ)
+document.addEventListener('click', e => { const b = e.target.closest('[data-otf]'); if(!b) return; OTF = OTF === b.dataset.otf ? '' : b.dataset.otf; render(); });
+function otCard(depot){
+  const d = DATA.date, k = d + '|' + depot;
+  if(OT.k !== k){
+    OT = {k: k, j: null, err: ''};
+    fetch('/api/report/ontime?' + new URLSearchParams({from: d, to: d, origin: depot})).then(r => r.ok ? r.json() : Promise.reject(r.status))
+      .then(j => { if(OT.k === k){ OT.j = j; render(); } }).catch(e => { if(OT.k === k){ OT.err = String(e); render(); } });
+  }
+  const lab = 'On Time ' + d.slice(8, 10) + '/' + d.slice(5, 7) + (depot ? ' · ' + depot : '');
+  if(OT.err === '403') return '';                                   // ไม่มีสิทธิ์ดูรายงาน = ไม่แสดง
+  if(!OT.j) return '<div class="c"><b class="mut">' + (OT.err ? '–' : '…') + '</b><span>' + esc(lab) + '</span></div>';
+  const kp = OT.j.kpi || {}, n = kp.drops || 0, pct = n ? Math.round(kp.pass / n * 1000) / 10 : null, ok = pct != null && pct >= 95;
+  const nw = DATA.rows.filter(x => (!depot || x.cells[SRC_COL] === depot) && x.ot === 'Delay' && !(x.why || {}).ot).length;
+  const bt = (v, t, col) => '<button type="button" data-otf="' + v + '" style="font:inherit;font-size:12.5px;border:1px solid ' + (OTF === v ? col : 'var(--line)') + ';background:' + (OTF === v ? col : 'transparent') + ';color:' + (OTF === v ? '#fff' : col) + ';border-radius:8px;padding:2px 8px;cursor:pointer;font-weight:700">' + t + '</button>';
+  return '<div class="c" style="min-width:230px" title="PASS = ส่งถึงลูกค้าไม่ช้าเกิน 30 นาที · Delay = ช้าเกิน 30 นาที · เป้า 95% · กดปุ่มเพื่อกรองตาราง">' +
+    '<b style="color:' + (pct == null ? 'var(--mut)' : ok ? '#16a34a' : 'var(--late)') + '">' + (pct == null ? '–' : pct + '%') + '</b>' +
+    '<span style="display:block">' + esc(lab) + (n ? ' · จาก ' + n + ' drop · ' + (ok ? '✓ ผ่านเป้า 95%' : '⚠ ต่ำกว่าเป้า 95%') : ' · ยังไม่มีผลในชีต') + ' · <a href="/report" style="color:inherit">รายงาน ›</a></span>' +
+    (n ? '<span style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px">' + bt('Delay', 'Delay ' + kp.delay, '#dc2626') + bt('nowhy', '📝 ยังไม่ใส่สาเหตุ ' + nw, '#c2410c') + bt('PASS', 'PASS ' + kp.pass, '#16a34a') + '</span>' : '') + '</div>';
+}
+
 // ── รถคันไหนจัดงานแล้ว: นับจากแถวของวันนั้น (ไม่นับแถวยกเลิก) ──
 function carUse(cellRows){                     // → {เบอร์รถ: {trips: ['เที่ยว 1', ...], drops: n}}
   const m = {};
@@ -10051,15 +10074,16 @@ function render(){
   const q = document.getElementById('q').value.trim().toLowerCase();
   const depot = document.getElementById('depot').value;
   updateBar();
+  const rows0 = DATA.rows.filter(x => !depot || x.cells[SRC_COL] === depot);
   const rows = DATA.rows.filter(x =>
-    (!depot || x.cells[SRC_COL] === depot) && (!ONLYCHG || x.chg) &&
+    (!depot || x.cells[SRC_COL] === depot) && (!ONLYCHG || x.chg) && (!OTF || (OTF === 'nowhy' ? x.ot === 'Delay' && !(x.why || {}).ot : x.ot === OTF)) &&
     (!q || x.cells.join(' ').toLowerCase().includes(q)));
-  const st = rows.filter(x => x.stored).length, cx = rows.filter(x => x.cancelled && !x.stored).length;     // โหลดเก็บ = รถมีงาน นับในใช้งานจริง
+  const st = rows0.filter(x => x.stored).length, cx = rows0.filter(x => x.cancelled && !x.stored).length;     // โหลดเก็บ = รถมีงาน นับในใช้งานจริง
   document.getElementById('cards').innerHTML =
-    '<div class="c"><b>' + rows.length + '</b><span>แถวแผนงาน</span></div>' +
-    '<div class="c"><b>' + (rows.length - cx) + '</b><span>ใช้งานจริง</span></div>' +
+    '<div class="c"><b>' + rows0.length + '</b><span>แถวแผนงาน</span></div>' +
+    '<div class="c"><b>' + (rows0.length - cx) + '</b><span>ใช้งานจริง</span></div>' +
     '<div class="c"><b>' + st + '</b><span>โหลดเก็บ (นับเป็นงาน)</span></div>' +
-    '<div class="c"><b style="color:var(--late)">' + cx + '</b><span>ยกเลิก</span></div>';
+    '<div class="c"><b style="color:var(--late)">' + cx + '</b><span>ยกเลิก</span></div>' + otCard(depot);
   // เลือกเฉพาะคอลัมน์ในกลุ่มที่เปิดอยู่ (B = เลข JOB ตรึงไว้เสมอ)
   const compact = COLMODE === 'compact';
   document.getElementById('chips').hidden = compact;                       // ปุ่มกลุ่มคอลัมน์ใช้เฉพาะมุมมอง "ทั้งหมด"
