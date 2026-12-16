@@ -8980,6 +8980,7 @@ PLAN_HTML = """<!doctype html>
   <button id="addOpen" title="กรอกงานที่เพิ่มเข้ามาเองบนเว็บ ทีละแถว — เพิ่มเข้าวันเดิม ไม่ลบงานเก่า">➕ เพิ่มงาน</button>
   <button id="impOpen" title="อัปโหลดใบจัดรถ Excel เพื่อตรวจและนำเข้า">📥 นำเข้า Excel</button>
   <button id="pasteOpen" title="คัดลอกตารางที่ลูกค้าให้มา (Excel/อีเมล) แล้ววางเป็นชุด">📋 วางข้อมูลลูกค้า</button>
+  <button id="ezvOpen" title="เปิดระบบส่งแผน Gas Bulk เข้า eZView (แท็บใหม่ · ล็อกอินด้วยบัญชี tms-ezview)" onclick="window.open('https://tms-ezview.gpsptglg.com/','_blank','noopener')">🛢 ส่งแผนเข้า eZView</button>
   <button class="primary" id="go">รีเฟรช</button>
 </div></header>
 <main>
