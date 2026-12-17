@@ -7060,7 +7060,7 @@ SETTINGS_HTML = """<!doctype html>
 
   <section>
     <h2>การแสดงผล</h2>
-    <label>รีเฟรชข้อมูลอัตโนมัติทุก</label>
+    <label>รีเฟรชข้อมูลอัตโนมัติทุก (กลางวัน 06:00–18:00 · กลางคืนทุก 30 นาที)</label>
     <div class="btns" id="ivBtns">
       <button type="button" class="pbtn" data-v="5">5 นาที</button>
       <button type="button" class="pbtn" data-v="10">10 นาที</button>
@@ -12579,9 +12579,12 @@ function syncStickyOffset(){
 window.addEventListener('resize', syncStickyOffset);
 syncStickyOffset();
 
-// รอบรีเฟรชอัตโนมัติ ตั้งได้ที่หน้า ⚙️ ตั้งค่า (ค่าเริ่มต้น 1 ชั่วโมง)
+// รอบรีเฟรชอัตโนมัติ: กลางวัน 06:00–18:00 ตามที่ตั้งในหน้า ⚙️ ตั้งค่า (ค่าเริ่มต้น 1 ชั่วโมง)
+// กลางคืน 18:00–06:00 ทุก 30 นาที (ถ้าตั้งห่างกว่านั้นไว้ ใช้ค่าที่ตั้ง) · กดรีเฟรชเองได้ตลอด
 const IV = parseInt(localStorage.getItem('gb_interval') || '60', 10);
-if(IV > 0) setInterval(load, IV * 60 * 1000);
+function ivNow(){ const h = new Date().getHours(); return (h >= 6 && h < 18) ? IV : Math.max(IV, 30); }
+function arNext(){ if(IV > 0) setTimeout(() => { load(); arNext(); }, ivNow() * 60 * 1000); }
+arNext();
 </script>
 </body>
 </html>
