@@ -12,6 +12,7 @@ Sources:
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import hmac
 import io
@@ -225,9 +226,8 @@ PAGES = [
      "api": ("/api/report/ontime",), "inherit": None},
     {"key": "ready",  "head": "รถ/คนพร้อมใช้",  "alias": ("พร้อมใช้",), "menu": "🚦 รถ/คนพร้อมใช้",   "path": "/ready",
      "api": ("/api/report/ready",), "inherit": "report"},
-    # ตัวอย่างรายงานใหม่ (ลบ # ออก แล้วทำหน้า /fuel กับ API /api/report/fuel):
-    # {"key": "fuel", "head": "รายงานน้ำมัน", "alias": (), "menu": "⛽ รายงานน้ำมัน", "path": "/fuel",
-    #  "api": ("/api/report/fuel",), "inherit": "report"},
+    {"key": "fuel",   "head": "รายงานน้ำมัน",   "alias": (),           "menu": "⛽ รายงานน้ำมัน",    "path": "/fuel",
+     "api": ("/api/report/fuel",), "inherit": "report"},
 ]
 # หน้าย่อยที่ใช้สิทธิ์ของหน้าอื่น: ตารางสถานะ พขร./รถ ทั้งเดือน (แก้ลงชีตได้ → สิทธิ์แผนงาน)
 EXTRA_PAGES = {"/plan/people": "plan", "/plan/hours": "plan", "/plan/cars": "plan"}
@@ -794,6 +794,11 @@ class TripOut(BaseModel):
     diff_minutes: Optional[int]   = None   # บวก=ช้า  ลบ=เร็ว
     actual:       bool            = False  # True = วัดจากเวลาถึงจริง ไม่ใช่ประมาณการ
     prediction:   str             = ""     # ข้อความอ่านง่าย
+    # แจ้งเตือนรถจอดนิ่ง (ผู้ใช้ 2026-12-22) — หน้าเว็บเทียบกับเกณฑ์ที่ตั้งเอง
+    stop_min:     Optional[int]   = None   # จอดนิ่งมากี่นาทีแล้ว (จากเวลารถวิ่งล่าสุด แท็บ ช่วงเวลาขับ)
+    stop_at:      str             = ""     # route = กลางทาง · depot = ในคลัง/ลานคลัง · dest = ที่ลูกค้า
+    stop_since:   str             = ""     # จอดตั้งแต่ HH:MM
+    dest_avg:     Optional[int]   = None   # ลูกค้านี้ปกติอยู่กี่นาที (ถึง→ออก เฉลี่ย 30 วัน)
 
 class SummaryResponse(BaseModel):
     date:       str
@@ -1417,6 +1422,7 @@ def fetch_trips(target_date: str) -> list[dict]:
             "load_out":   _cell_time(_cell(row, PLAN_LOAD_OUT)),   # AD
             "depart":     _cell_time(_cell(row, PLAN_DEPART)),     # AE ออกคลังจริง
             "arrive":     _cell_time(_cell(row, PLAN_ARRIVE)),     # AF ถึงจริง
+            "leave":      _cell_time(_cell(row, PLAN_LEAVE)),      # AG ออกปลายทางจริง
             "tms_filled": False,                                   # เติมจาก TMS ด้านล่าง
         })
     return trips
@@ -1606,6 +1612,110 @@ def _prefetch_routes(trips, api_budget, ptgl_map, dest_map, is_today) -> None:
 
 
 # ─── ENDPOINT ────────────────────────────────────────────────────────────────
+
+STOP_MIN_SHOW = 10          # จอดนิ่งน้อยกว่านี้ไม่ต้องส่งไปหน้าเว็บ (เกณฑ์แจ้งเตือนจริงตั้งที่หน้า ⚙️ ตั้งค่า)
+_avg_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _plate_norm(v: str) -> str:
+    return re.sub(r"[\s.\-_/()]+", "", str(v or ""))
+
+
+def _last_move_by_car() -> dict[str, float]:
+    """เวลาที่รถวิ่งครั้งล่าสุด (ms) ต่อคัน จากแท็บ ช่วงเวลาขับ (สคริปต์เขียนทุก 5 นาที · คอลัมน์ J = lastMoveTs)
+    คีย์: ทะเบียนแบบตัดขีด/ช่องว่าง · คีย์รถแบบ PTL456 · เลขท้าย 4 หลัก(+เลขหน้า) — ให้จับคู่กับแผนงานได้หลายแบบ"""
+    rows = _fetch_sheet(DRV_HOURS_SRC, DRV_HOURS_SRC_TAB)
+    out: dict[str, float] = {}
+    for r in rows[1:]:
+        try:
+            ms = float(_cell(r, 9) or 0)
+        except ValueError:
+            continue
+        p = _cell(r, 2)
+        if not ms or not p:
+            continue
+        m = re.search(r"(\d+)\s*-\s*(\d{4})", p)
+        for k in (_plate_norm(p), _car_key(p), (m.group(1) + "-" + m.group(2)) if m else ""):
+            if k and ms > out.get(k, 0):
+                out[k] = ms
+    return out
+
+
+def _dest_avg_mins() -> dict[str, int]:
+    """ลูกค้าแต่ละราย ปกติรถอยู่ที่จุดส่งกี่นาที (AF ถึง → AG ออก) เฉลี่ย 30 วันล่าสุด · แคช 1 ชม."""
+    hit = _avg_cache.get("d")
+    if hit and time() - hit[0] < 3600:
+        return hit[1]
+    since = (_thai_now() - timedelta(days=30)).strftime("%Y-%m-%d")
+    acc: dict[str, list] = {}
+    for r in _fetch_sheet(SOURCE_ID, PLAN_TAB)[1:]:
+        d = _parse_date(_cell(r, PLAN_DATE))
+        if not d or d < since:
+            continue
+        a, l = _rep_dt(_cell(r, PLAN_ARRIVE)), _rep_dt(_cell(r, PLAN_LEAVE))
+        if not a or not l:
+            continue
+        mins = (l - a).total_seconds() / 60
+        if 5 <= mins <= 600:
+            acc.setdefault(_cell(r, PLAN_DEST), []).append(mins)
+    out = {k: int(round(sum(v) / len(v))) for k, v in acc.items() if k and len(v) >= 2}
+    _avg_cache["d"] = (time(), out)
+    return out
+
+
+def _mark_stops(trips: list, results: list, ptgl_map: dict, dest_map: dict) -> None:
+    """ใส่ stop_min/stop_at ให้แถวที่เป็นงานปัจจุบันของรถแต่ละคัน (คันละแถวเดียว)
+    dest  = รถอยู่ห่างลูกค้าของแถวนั้นไม่เกิน NEAR_DEST_KM และยังไม่มีเวลาออก (AG)
+    depot = อยู่ใกล้คลังต้นทาง (ยังมีงานค้าง)
+    route = นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว และยังมีงานค้าง"""
+    try:
+        lm = _last_move_by_car()
+    except Exception:
+        return
+    try:
+        avg = _dest_avg_mins()
+    except Exception:
+        avg = {}
+    now_ms = time() * 1000
+    groups: dict[str, list[int]] = {}
+    for i, r in enumerate(results):
+        if trips[i]["car_key"] and r.status != "cancelled":
+            groups.setdefault(trips[i]["car_key"], []).append(i)
+    for ck, idxs in groups.items():
+        pos = ptgl_map.get(ck)
+        if not pos or any(results[i].gps_stale for i in idxs):
+            continue
+        if (pos.get("speed") or 0) > 3:
+            continue                                  # กำลังวิ่งอยู่
+        pl = trips[idxs[0]]["plate"]
+        m = re.search(r"(\d+)\s*-\s*(\d{4})", pl or "")
+        last = lm.get(_plate_norm(pl)) or lm.get(ck) or (lm.get(m.group(1) + "-" + m.group(2)) if m else None)
+        if not last:
+            continue
+        stop = int((now_ms - last) // 60000)
+        if stop < STOP_MIN_SHOW:
+            continue
+        near = lambda c: bool(c) and _haversine_km(pos["lat"], pos["lng"], c[0], c[1]) <= NEAR_DEST_KM
+        idxs.sort(key=lambda i: (_to_mins(trips[i]["sched_time"]) or 0, int(_extract_car_no(trips[i]["drop"]) or 0)))
+        open_ = [i for i in idxs if results[i].status != "arrived" and not trips[i]["leave"]]
+        at_i, where = None, ""
+        for i in idxs:
+            if not trips[i]["leave"] and near(dest_map.get(trips[i]["customer"])):
+                at_i, where = i, "dest"
+                break
+        if not where and open_:
+            if any(near(DEPOTS.get(trips[i]["source"])) for i in idxs):
+                at_i, where = open_[0], "depot"
+            elif any(trips[i]["load_out"] or trips[i]["depart"] for i in idxs):
+                at_i, where = open_[0], "route"
+        if at_i is None:
+            continue
+        r = results[at_i]
+        r.stop_min, r.stop_at = stop, where
+        r.stop_since = (datetime.utcfromtimestamp(last / 1000) + timedelta(hours=7)).strftime("%H:%M")
+        if where == "dest":
+            r.dest_avg = avg.get(trips[at_i]["customer"])
+
 
 @app.get("/api/trips", response_model=SummaryResponse, summary="ดึงทริป+ETA ตามวันที่")
 def get_trips(
@@ -1882,6 +1992,9 @@ def get_trips(
             else:
                 cur.status     = "transit"
                 cur.prediction = f"น่าจะถึงตรงเวลา — {note}"
+
+    if is_today:
+        _mark_stops(trips, results, ptgl_map, dest_map)
 
     arrived    = sum(1 for r in results if r.status == "arrived")
     in_transit = sum(1 for r in results if r.status in ("transit", "early"))
@@ -4279,6 +4392,234 @@ def report_ontime(date_from: str = Query(None, alias="from"), date_to: str = Que
     return rep
 
 
+# ─── รายงานน้ำมัน (อ่านอย่างเดียว — ชีตรถปั๊ม "Data Summary" และชีตรถเข้าคลัง "Data all") ─────────────
+# สองชีตนี้เปิดแชร์แบบใครมีลิงก์ก็อ่านได้ จึงอ่านผ่าน CSV export ไม่ต้องแชร์ให้ service account
+# ไฟล์ใหญ่ (8–18 MB) เลยแปลงเก็บเฉพาะคอลัมน์ที่ใช้ แล้วแคชไว้ ไม่เก็บชื่อ/เบอร์โทร พขร.
+FUEL_SOURCES = {
+    "pump": {"id": os.environ.get("FUEL_PUMP_SHEET_ID", "1X-IggiICbb1u0IZALje6ezHjSfgBGSnAZKQtxuG3vf4"),
+             "gid": os.environ.get("FUEL_PUMP_GID", "842263431"), "label": "รถปั๊ม",
+             "words": {"origin": "คลังสังกัด", "dest": "สถานี", "wait": "รอเข้าโรงจ่าย", "load": "โหลด",
+                       "travel": "เดินทางจัดส่ง", "unload": "อยู่ที่สถานี"}},
+    "depot": {"id": os.environ.get("FUEL_DEPOT_SHEET_ID", "1oesUSs5Z7-XTI-9nYlBUiE7368tELmZWrEh9I708yq4"),
+              "gid": os.environ.get("FUEL_DEPOT_GID", "1441018910"), "label": "รถเข้าคลัง",
+              "words": {"origin": "ต้นทาง", "dest": "คลังปลายทาง", "wait": "รอที่ลานจอดโรงกลั่น", "load": "โหลด",
+                        "travel": "เดินทางขาไป", "unload": "รอดัน + ดันน้ำมัน"}},
+}
+FUEL_OILS = ["ผสม", "ADO", "ADO+B20", "B20", "E20", "GSH91", "GSH95", "ULG"]
+FUEL_NO_OIL = "ไม่ระบุ"                       # รถปั๊มก่อน พ.ค. 2026 ชีตยังไม่มีปริมาณน้ำมัน
+FUEL_PUMP_VOL = (("ดีเซล", "ADO"), ("DIESEL B20", "B20"), ("G91", "GSH91"), ("E20", "E20"), ("เบนซิน", "ULG"), ("G95", "GSH95"))
+FUEL_STAGES = {
+    "pump": (("รอเข้าโรงจ่าย", "RS สถานะรอเข้าโรงจ่าย"), ("โหลด", "RS สถานะเข้าโหลด"),
+             ("เดินทาง", "RS สถานะเวลาเดินทาง"), ("ลงน้ำมัน", "RS สถานะลงน้ำมัน")),
+    "depot": (("รอโหลด", "สถานะรอโหลด"), ("โหลด", "สถานะโหลด"), ("เดินทาง", "สถานะเดินทาง"),
+              ("รอดัน", "สถานะรอดัน"), ("ดันน้ำมัน", "สถานะดันน้ำมัน")),
+}
+FUEL_CACHE_TTL = 30 * 60
+FUEL_MAX_MIN = 24 * 60                        # รอ/โหลด/อยู่ที่สถานี เกินนี้ถือว่าบันทึกผิด ไม่นำมาคิด
+FUEL_MAX_TRAVEL = 72 * 60                     # เดินทางไกลสุดจริงราว 48 ชม. ค่าที่เกินนี้คือบันทึกผิด
+_fuel_cache: dict = {}
+
+
+def _fuel_date(raw: str) -> str:
+    """'6/11/2026' หรือ '06/11/2026 ...' → '2026-11-06' · ไม่ใช่วันที่ = ''"""
+    m = re.match(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})", raw or "")
+    if not m:
+        return ""
+    d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return f"{y - 543 if y > 2400 else y:04d}-{mo:02d}-{d:02d}"
+
+
+def _fuel_num(raw: str) -> float:
+    try:
+        return float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return 0.0
+
+
+def _fuel_span(raw: str, limit: int):
+    """นาที (ตัวเลข หรือ ช:นน:วว) ที่อยู่ในช่วงสมเหตุสมผล · 0, ค่าว่าง และค่าเกินเพดาน = None"""
+    t = str(raw or "").strip()
+    if ":" in t:
+        p = t.split(":")
+        try:
+            v = int(p[0]) * 60 + int(p[1]) + (int(p[2]) / 60 if len(p) > 2 else 0)
+        except ValueError:
+            return None
+    else:
+        v = _fuel_num(t)
+    return round(v, 2) if 0 < v <= limit else None
+
+
+def _fuel_pass(raw: str):
+    t = str(raw or "").replace(" ", "").lower()
+    return True if t == "pass" else False if t == "nopass" else None
+
+
+def _fuel_oil_label(oils: set) -> str:
+    """ใช้กติกาเดียวกับคอลัมน์ ชนิดน้ำมัน ของชีตรถเข้าคลัง"""
+    if not oils:
+        return FUEL_NO_OIL
+    if len(oils) == 1:
+        return next(iter(oils))
+    return "ADO+B20" if oils == {"ADO", "B20"} else "ผสม"
+
+
+def _fuel_parse(src: str, rows: list) -> list:
+    if not rows:
+        return []
+    ix: dict = {}
+    for i, h in enumerate(rows[0]):
+        ix.setdefault(h.strip(), i)                    # ชื่อหัวซ้ำ (ต้นทาง/ปลายทาง) ใช้คอลัมน์แรก
+
+    def col(r, name):
+        i = ix.get(name)
+        return r[i].strip() if i is not None and i < len(r) else ""
+
+    stages = FUEL_STAGES[src]
+    recs = []
+    if src == "pump":
+        trip_oils: dict = {}
+        for n, r in enumerate(rows[1:]):
+            day = _fuel_date(col(r, "แผนงาน"))
+            if not day:
+                continue
+            trip = col(r, "Ref.") or f"{day}|{col(r, 'เบอร์รถ')}|{col(r, 'รอบงาน')}|{n}"
+            oils = trip_oils.setdefault(trip, set())
+            oils.update(o for h, o in FUEL_PUMP_VOL if _fuel_num(col(r, h)) > 0)
+            group = col(r, "ปั๊มของคลัง").upper() if col(r, "ปั๊มของคลัง") == "Kk" else col(r, "ปั๊มของคลัง")
+            recs.append({"d": day, "t": trip, "o": group if group and not group.startswith("#") else FUEL_NO_OIL,
+                         "ln": col(r, "สายงาน"), "dest": col(r, "PTC"),
+                         "w": _fuel_span(col(r, "Act.เวลารอคอยเข้าโรงจ่าย"), FUEL_MAX_MIN),
+                         "l": _fuel_span(col(r, "Act.เวลาเข้าโหลด"), FUEL_MAX_MIN),
+                         "tr": _fuel_span(col(r, "Act.เวลาเดินทางจัดส่ง"), FUEL_MAX_TRAVEL),
+                         "st": _fuel_span(col(r, "Act.เวลาอยู่ในสถานี"), FUEL_MAX_MIN),
+                         "ot": _fuel_pass(col(r, "On Time ส่งตรงเวลาที่ลูกค้าต้องการ")),
+                         "rs": tuple(_fuel_pass(col(r, h)) for _, h in stages)})
+        for x in recs:                                 # น้ำมันของเที่ยว = รวมทุก drop ใน Ref. เดียวกัน
+            x["oil"] = _fuel_oil_label(trip_oils[x["t"]])
+    else:
+        for n, r in enumerate(rows[1:]):
+            day = _fuel_date(col(r, "Date"))
+            if not day:
+                continue
+            recs.append({"d": day, "t": n, "o": col(r, "ต้นทาง") or FUEL_NO_OIL, "oil": col(r, "ชนิดน้ำมัน") or FUEL_NO_OIL,
+                         "ln": col(r, "สายงาน"), "dest": col(r, "ปลายทาง"),
+                         "w": _fuel_span(col(r, "ลานจอดโรงกลั่น"), FUEL_MAX_MIN),
+                         "l": _fuel_span(col(r, "เวลาโรงกลั่น"), FUEL_MAX_MIN),
+                         "tr": _fuel_span(col(r, "เวลาเดินทางขาไป"), FUEL_MAX_TRAVEL),
+                         "st": _fuel_span(col(r, "รอดัน+ดัน"), FUEL_MAX_MIN),
+                         "ot": _fuel_pass(col(r, "สถานะ Ontime RS")),
+                         "rs": tuple(_fuel_pass(col(r, h)) for _, h in stages)})
+    return recs
+
+
+def _fuel_records(src: str, fresh: bool = False) -> tuple:
+    """(แถวที่แปลงแล้ว, เวลาที่อ่าน) — อ่านชีตไม่ได้แต่มีของเก่า ใช้ของเก่าแทนหน้าจอว่าง"""
+    hit = _fuel_cache.get(src)
+    if hit and not fresh and time() - hit[1] < FUEL_CACHE_TTL:
+        return hit
+    cfg = FUEL_SOURCES[src]
+    url = f"https://docs.google.com/spreadsheets/d/{cfg['id']}/export?format=csv&gid={cfg['gid']}"
+    try:
+        res = httpx.get(url, follow_redirects=True, timeout=45)
+        res.raise_for_status()
+        if "csv" not in res.headers.get("content-type", ""):
+            raise ValueError("ชีตไม่ได้เปิดให้อ่านด้วยลิงก์")
+        res.encoding = "utf-8"
+        hit = (_fuel_parse(src, list(csv.reader(io.StringIO(res.text)))), time())
+    except Exception:
+        if hit:
+            return hit
+        raise
+    _fuel_cache[src] = hit
+    return hit
+
+
+def _fuel_stat(vals: list) -> dict:
+    return {"n": len(vals), "min": min(vals), "max": max(vals), "avg": round(sum(vals) / len(vals), 2)} if vals else \
+        {"n": 0, "min": None, "max": None, "avg": None}
+
+
+def _fuel_group(rows: list, key: str, order: list = None) -> list:
+    groups: dict = {k: [] for k in order or []}
+    for r in rows:
+        groups.setdefault(r[key], []).append(r)
+    out = []
+    for name in (order or []) + sorted(k for k in groups if k not in (order or [])):
+        g = groups[name]
+        out.append({"name": name, "trips": len({r["t"] for r in g}), "drops": len(g),
+                    "wait": _fuel_stat([r["w"] for r in g if r["w"] is not None]),
+                    "load": _fuel_stat([r["l"] for r in g if r["l"] is not None])})
+    return out
+
+
+def build_fuel_report(recs: list, src: str, d_from: str, d_to: str, f: dict) -> dict:
+    rows = [r for r in recs if d_from <= r["d"] <= d_to
+            and (not f["origin"] or r["o"] == f["origin"]) and (not f["oil"] or r["oil"] == f["oil"])
+            and (not f["line"] or r["ln"] == f["line"]) and (not f["dest"] or r["dest"] == f["dest"])
+            and (not f["status"] or r["ot"] is (f["status"] == "PASS"))]
+
+    def avg(key):
+        return _fuel_stat([r[key] for r in rows if r[key] is not None])["avg"]
+
+    dests: dict = {}
+    for r in rows:
+        dests.setdefault(r["dest"], []).append(r)
+    by_dest = []
+    for name, g in dests.items():
+        s = _fuel_stat([r["st"] for r in g if r["st"] is not None])
+        if name and s["n"]:
+            by_dest.append({"dest": name, "n": s["n"], "unload": s["avg"]})
+    by_dest.sort(key=lambda x: -x["unload"])
+    stages = []
+    for i, (label, _) in enumerate(FUEL_STAGES[src]):
+        ok = sum(1 for r in rows if r["rs"][i] is True)
+        bad = sum(1 for r in rows if r["rs"][i] is False)
+        stages.append({"stage": label, "pass": ok, "fail": bad})
+    lines: dict = {}
+    for r in rows:
+        if r["ln"]:
+            lines[r["ln"]] = lines.get(r["ln"], 0) + 1
+    return {"n_rows": len(rows),
+            "kpi": {"pass": sum(1 for r in rows if r["ot"] is True), "delay": sum(1 for r in rows if r["ot"] is False),
+                    "trips": len({r["t"] for r in rows}), "wait": avg("w"), "load": avg("l"),
+                    "travel": avg("tr"), "unload": avg("st")},
+            "by_oil": [g for g in _fuel_group(rows, "oil", list(FUEL_OILS)) if g["name"] != FUEL_NO_OIL or g["drops"]],
+            "by_origin": _fuel_group(rows, "o"),
+            "by_class": [{"cls": k, "n": v} for k, v in lines.items()],
+            "by_dest": by_dest, "stages": stages}
+
+
+@app.get("/api/report/fuel", include_in_schema=False)
+def report_fuel(src: str = "pump", date_from: str = Query(None, alias="from"), date_to: str = Query(None, alias="to"),
+                fresh: int = Query(0), origin: str = "", oil: str = "", line: str = "", status: str = "", dest: str = ""):
+    """รายงานรถปั๊ม/รถเข้าคลัง ของช่วงวันที่ (ค่าเริ่มต้น = วันล่าสุดที่มีข้อมูล) — อ่านชีตอย่างเดียว"""
+    if src not in FUEL_SOURCES:
+        raise HTTPException(400, "ไม่รู้จักแหล่งข้อมูล")
+    try:
+        recs, read_at = _fuel_records(src, bool(fresh))
+    except Exception as e:
+        raise HTTPException(502, f"อ่านชีต{FUEL_SOURCES[src]['label']}ไม่ได้ — {type(e).__name__}")
+    today = _today_thai()
+    days = [r["d"] for r in recs if r["d"] <= today]
+    latest = max(days) if days else today
+    d_from = _parse_date(date_from or "") or latest
+    d_to = _parse_date(date_to or "") or d_from
+    if d_to < d_from:
+        d_from, d_to = d_to, d_from
+    f = {"origin": origin, "oil": oil, "line": line, "status": status, "dest": dest}
+    rep = build_fuel_report(recs, src, d_from, d_to, f)
+    n = (datetime.strptime(d_to, "%Y-%m-%d") - datetime.strptime(d_from, "%Y-%m-%d")).days + 1
+    p_to = (datetime.strptime(d_from, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    p_from = (datetime.strptime(d_from, "%Y-%m-%d") - timedelta(days=n)).strftime("%Y-%m-%d")
+    prev = build_fuel_report(recs, src, p_from, p_to, f)
+    rep["prev"] = {"from": p_from, "to": p_to, "n_rows": prev["n_rows"], "kpi": prev["kpi"]}
+    rep.update({"src": src, "label": FUEL_SOURCES[src]["label"], "words": FUEL_SOURCES[src]["words"], "from": d_from, "to": d_to,
+                "latest": latest, "target": ONTIME_TARGET, "read_at": int(read_at),
+                "origins": sorted({r["o"] for r in recs}), "oils": FUEL_OILS, "lines": sorted({r["ln"] for r in recs if r["ln"]})})
+    return rep
+
+
 # ─── รถ/คนพร้อมใช้งาน (อ่านอย่างเดียว — ชีตข้อมูลรถ+พขร. และชีตแผนงาน) ──────────────────────────
 # แท็บ "ข้อมูลรถ" / "ข้อมูลพขร." เก็บสถานะเป็นตารางรายวัน แยกบล็อกตามเดือนเรียงไปทางขวา:
 #   แถวเหนือหัวตารางเขียน "สถานะรถพร้อมใช้ ประจำเดือน ตุลาคม Y2026" แล้วหัวตารางเป็น "01 พฤ" "02 ศ" ...
@@ -6186,6 +6527,11 @@ def report_page(request: Request):
     return _nav(REPORT_HTML, request)
 
 
+@app.get("/fuel", response_class=HTMLResponse, include_in_schema=False)
+def fuel_page(request: Request):
+    return _nav(FUEL_HTML, request)
+
+
 @app.get("/plan", response_class=HTMLResponse, include_in_schema=False)
 def plan_page(request: Request):
     return _nav(PLAN_HTML, request)
@@ -6662,7 +7008,7 @@ def _manual_html() -> str:
     return head + MANUAL_BODY
 
 
-MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ) · บรรทัดล่างบอกว่าในนั้นเป็นโหลดเก็บกี่เที่ยว</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
+MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr><tr><th>🔔 แจ้งเตือนจอดนาน</th><td><div class="fl"><span class="st">เวลารถวิ่งล่าสุด (แท็บ ช่วงเวลาขับ ทุก 5 นาที)</span><span class="ar">➜</span><span class="st">จอดนิ่ง = ตอนนี้ − วิ่งล่าสุด</span><span class="ar">➜</span><span class="st">ดูว่าจอดที่ไหน</span><span class="ar">➜</span><span class="st">เกินเกณฑ์ = 🔔</span></div>① จอดกลางทาง (นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว) เกิน 30 นาที · ② จอดในคลัง (ห่างคลังไม่เกิน 3 กม. ยังมีงานค้าง) เกิน 110 นาที · ③ จุดส่ง (ห่างลูกค้าไม่เกิน 3 กม. ยังไม่มีเวลาออก AG) เกิน 20 นาที หรือเกินค่าเฉลี่ยของลูกค้านั้น (ถึง→ออก 30 วัน) ถ้ามากกว่า · ปรับเกณฑ์ที่ ⚙️ ตั้งค่า · กดชิป 🔔 = ดูเฉพาะคันที่เตือน</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ) · บรรทัดล่างบอกว่าในนั้นเป็นโหลดเก็บกี่เที่ยว</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
 
 
 @app.get("/manual", response_class=HTMLResponse, include_in_schema=False)
@@ -7061,7 +7407,7 @@ SETTINGS_HTML = """<!doctype html>
 
   <section>
     <h2>การแสดงผล</h2>
-    <label>รีเฟรชข้อมูลอัตโนมัติทุก (กลางวัน 05:00–18:00 · กลางคืนทุก 30 นาที)</label>
+    <label>รีเฟรชข้อมูลอัตโนมัติทุก (กลางวัน 05:00–18:00 · กลางคืนทุก 1 ชั่วโมง)</label>
     <div class="btns" id="ivBtns">
       <button type="button" class="pbtn" data-v="5">5 นาที</button>
       <button type="button" class="pbtn" data-v="10">10 นาที</button>
@@ -7076,8 +7422,15 @@ SETTINGS_HTML = """<!doctype html>
       <option value="hour">⏰ ต้องไล่ชั่วโมงนี้</option>
       <option value="late">🔴 ช้า</option>
       <option value="active">🚚 ยังไม่ถึง</option>
+      <option value="alert">🔔 แจ้งเตือนจอดนาน</option>
       <option value="all">ทั้งหมด</option>
     </select>
+    <label>🔔 แจ้งเตือนรถจอดนิ่ง (นาที) — เกินเท่านี้ขึ้นเตือนในหน้าเช็กรถ</label>
+    <div class="btns">
+      <span>จอดกลางทาง <input id="alRoute" type="number" min="5" style="width:70px"></span>
+      <span>จอดในคลัง <input id="alDepot" type="number" min="5" style="width:70px"></span>
+      <span>จุดส่ง <input id="alDest" type="number" min="5" style="width:70px"> <small>(ถ้าลูกค้ามีค่าเฉลี่ยมากกว่า ใช้ค่าเฉลี่ย)</small></span>
+    </div>
     <label>บันทึกสถานะที่แก้ไข (จากปุ่มอัปเดตสถานะ) ลง Sheet ทุก</label>
     <div class="btns" id="svBtns">
       <button type="button" class="pbtn" data-v="5">5 นาที</button>
@@ -7113,8 +7466,10 @@ SETTINGS_HTML = """<!doctype html>
 </div>
 <script>
   const ft = document.getElementById('ft');
-  let ivValue = localStorage.getItem('gb_interval') || '60';
+  let ivValue = localStorage.getItem('gb_interval') || '30';
   ft.value = localStorage.getItem('gb_filter') || 'hour';
+  const AL_IN = {alRoute: ['gb_al_route', '30'], alDepot: ['gb_al_depot', '110'], alDest: ['gb_al_dest', '20']};
+  Object.keys(AL_IN).forEach(id => document.getElementById(id).value = localStorage.getItem(AL_IN[id][0]) || AL_IN[id][1]);
 
   const ivBtns = document.querySelectorAll('#ivBtns .pbtn');
   function paintIvBtns(){
@@ -7135,6 +7490,7 @@ SETTINGS_HTML = """<!doctype html>
     localStorage.setItem('gb_interval', ivValue);
     localStorage.setItem('gb_filter',   ft.value);
     localStorage.setItem('gb_save_interval', svValue);
+    Object.keys(AL_IN).forEach(id => { const v = parseInt(document.getElementById(id).value, 10); if(v > 0) localStorage.setItem(AL_IN[id][0], String(v)); });
     document.getElementById('done').textContent = 'บันทึกแล้ว ✓';
     setTimeout(() => document.getElementById('done').textContent = '', 2000);
   };
@@ -11814,6 +12170,8 @@ DASHBOARD_HTML = """<!doctype html>
         color:var(--mut);cursor:pointer;font-size:13.5px;font-weight:600}
   .chip:hover{border-color:#2563eb;color:#2563eb}
   .chip.on{background:#2563eb;border-color:#2563eb;color:#fff}
+  .chip.alhot:not(.on){border-color:#dc2626;color:#dc2626;font-weight:700}
+  .alstop{background:#fef3c7!important;color:#92400e!important}
   .note{color:var(--mut);font-size:13px;margin:10px 2px}
   .linkbtn{background:none;border:0;padding:0;font:inherit;color:var(--tr);
      cursor:pointer;text-decoration:underline}
@@ -11964,6 +12322,7 @@ DASHBOARD_HTML = """<!doctype html>
       <button class="chip on" data-f="hour">⏰ ต้องไล่ชั่วโมงนี้</button>
       <button class="chip" data-f="late">🔴 ช้า</button>
       <button class="chip" data-f="active">🚚 ยังไม่ถึง</button>
+      <button class="chip" data-f="alert" id="alChip">🔔 แจ้งเตือนจอดนาน</button>
       <button class="chip" data-f="all">ทั้งหมด</button>
     </div>
   </div>
@@ -12344,8 +12703,22 @@ const STATUS_FILTERS = {
   cancelled: t => t.status === 'cancelled',
 };
 
+// ── แจ้งเตือนรถจอดนิ่ง (เกณฑ์ตั้งที่หน้า ⚙️ ตั้งค่า) ──────────────────────
+const AL = {route: +(localStorage.getItem('gb_al_route') || 30),
+            depot: +(localStorage.getItem('gb_al_depot') || 110),
+            dest:  +(localStorage.getItem('gb_al_dest')  || 20)};
+const AL_TXT = {route: 'จอดกลางทางนาน', depot: 'จอดในคลังนาน', dest: 'จุดส่งนานเกินมาตรฐาน'};
+function alertOf(t){
+  if(t.stop_min == null || !t.stop_at || !AL[t.stop_at]) return null;
+  const lim = t.stop_at === 'dest' && t.dest_avg ? Math.max(AL.dest, t.dest_avg) : AL[t.stop_at];
+  if(t.stop_min < lim) return null;
+  return {lim: lim, text: '🔔 ' + AL_TXT[t.stop_at] + ' ' + dur(t.stop_min) + ' (จอดตั้งแต่ ' + esc(t.stop_since) + ' · เกณฑ์ ' + dur(lim)
+          + (t.stop_at === 'dest' && t.dest_avg ? ' = ค่าเฉลี่ยลูกค้านี้' : '') + ')'};
+}
+
 function keep(t){                     // กรองตามชิป/การ์ดที่เลือก
   if(STATUS_FILTERS[FILTER]) return STATUS_FILTERS[FILTER](t);
+  if(FILTER === 'alert') return !!alertOf(t);
   // คันที่ปิดงานแล้วเอาออกจากตารางทุกมุมมอง (กดปุ่มใต้ตารางเพื่อดูย้อนหลังได้)
   // เพราะเรียงตามไฟล์ต้นทาง คันที่ยังต้องไล่จะกระจายอยู่ทั่วตาราง ถ้าคันที่ปิดงาน
   // แล้วยังค้างอยู่ด้วยจะหาคันที่ต้องทำจริงยากมาก
@@ -12439,7 +12812,8 @@ function render(){
     const diff = diffText(t);
     const badge = '<span class="badge s-'+esc(t.status)+'">'
                 + (LABEL[t.status]||esc(t.status))+'</span>'
-                + (call ? '<span class="callnow">📞 ยังไม่ออกคลัง · โทรตาม</span>' : '');
+                + (call ? '<span class="callnow">📞 ยังไม่ออกคลัง · โทรตาม</span>' : '')
+                + (alertOf(t) ? '<span class="callnow alstop">' + alertOf(t).text + '</span>' : '');
     return '<tr class="'+(isChaseDone(k)?'done':'')+'">'
       + '<td data-l="ประจำวันที่" class="mono mut">'+esc(t.date)+'</td>'
       + '<td data-l="คลังต้นทาง">'+esc(t.source)+'</td>'
@@ -12469,6 +12843,10 @@ function render(){
 
   document.getElementById('tbl').classList.toggle('hide-ot',
     !ALL.some(t => String(t.ontime||'').trim()));   // ไม่มีข้อมูล On Time ก็ซ่อนคอลัมน์ไป
+
+  const alN = ALL.filter(alertOf).length;
+  const alC = document.getElementById('alChip');
+  if(alC){ alC.textContent = '🔔 แจ้งเตือนจอดนาน' + (alN ? ' (' + alN + ')' : ''); alC.classList.toggle('alhot', alN > 0); }
 
   const doneCount = ALL.filter(isDone).length;
   const foot = document.getElementById('foot');
@@ -12591,10 +12969,10 @@ function syncStickyOffset(){
 window.addEventListener('resize', syncStickyOffset);
 syncStickyOffset();
 
-// รอบรีเฟรชอัตโนมัติ: กลางวัน 05:00–18:00 ตามที่ตั้งในหน้า ⚙️ ตั้งค่า (ค่าเริ่มต้น 1 ชั่วโมง)
-// กลางคืน 18:00–05:00 ทุก 30 นาที (ถ้าตั้งห่างกว่านั้นไว้ ใช้ค่าที่ตั้ง) · กดรีเฟรชเองได้ตลอด
-const IV = parseInt(localStorage.getItem('gb_interval') || '60', 10);
-function ivNow(){ const h = new Date().getHours(); return (h >= 5 && h < 18) ? IV : Math.max(IV, 30); }
+// รอบรีเฟรชอัตโนมัติ: กลางวัน 05:00–18:00 ตามที่ตั้งในหน้า ⚙️ ตั้งค่า (ค่าเริ่มต้น 30 นาที)
+// กลางคืน 18:00–05:00 ทุก 1 ชั่วโมง (ถ้าตั้งห่างกว่านั้นไว้ ใช้ค่าที่ตั้ง) · กดรีเฟรชเองได้ตลอด
+const IV = parseInt(localStorage.getItem('gb_interval') || '30', 10);
+function ivNow(){ const h = new Date().getHours(); return (h >= 5 && h < 18) ? IV : Math.max(IV, 60); }
 function arNext(){ if(IV > 0) setTimeout(() => { load(); arNext(); }, ivNow() * 60 * 1000); }
 arNext();
 </script>
@@ -12690,15 +13068,306 @@ THEME_HEAD = """<style id="thcss">
 """
 
 
+FUEL_HTML = """<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>รายงานน้ำมัน — Gasbulk Track PTGLG</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&display=swap" rel="stylesheet" crossorigin="anonymous">
+__REPORT_CSS__
+</head>
+<body>
+<aside class="side"></aside>
+<header><div class="hd">
+  <div class="ttl"><h1 id="title">รายงานน้ำมัน PTGLG</h1><p id="stamp">อ่านอย่างเดียวจากชีตต้นทาง</p></div>
+  <span class="grow"></span>
+  <div class="seg" id="srcSeg"><button data-s="pump">รถปั๊ม</button><button data-s="depot">รถเข้าคลัง</button></div>
+  <div class="seg" id="presets"><button data-p="1">วันล่าสุด</button><button data-p="7">7 วัน</button><button data-p="30">30 วัน</button><button data-p="m">เดือนนี้</button></div>
+  <div class="rng"><input type="date" id="dFrom" aria-label="ตั้งแต่วันที่"><span style="color:var(--mut)">–</span><input type="date" id="dTo" aria-label="ถึงวันที่"></div>
+  <button class="btn" id="go">ดูรายงาน</button>
+  <button class="btn2" id="refresh" title="อ่านข้อมูลจากชีตใหม่ทันที">🔄 รีเฟรช</button>
+  <button class="btn2" id="snap" title="บันทึกหน้ารายงานเป็นรูป เพื่อส่งต่อทาง LINE / อีเมล">📷 แคปส่ง</button>
+</div></header>
+<main id="main">
+  <div class="fbar" data-nosnap="1">
+    <span class="lbl">ตัวกรอง</span>
+    <select id="fOil"></select><select id="fOrigin"></select><select id="fLine"></select>
+    <select id="fStatus"><option value="">On Time: ทั้งหมด</option><option value="PASS">PASS</option><option value="Delay">Delay</option></select>
+  </div>
+  <div class="chips" id="active" data-nosnap="1"></div>
+  <div id="err" class="err" hidden></div>
+  <div class="cmpnote" id="cmpNote"></div>
+  <div class="tiles" id="tiles"></div>
+  <div class="panels">
+    <section class="panel w8 fillp"><div class="ph"><h3 id="stackT"></h3><span class="sub">นาที (เฉลี่ย)</span>
+      <div class="legend"><span><i class="lw"></i><span id="lgW"></span></span><span><i class="ll"></i>โหลด</span></div></div>
+      <p class="hint">แท่งเดียวต่อกัน: <b style="color:var(--wc)">ม่วง = รอ</b> ต่อด้วย <b style="color:var(--lc)">ชมพู = โหลด</b> · ตัวเลขขวา = รวมเวลาอยู่ที่ต้นทาง · ในวงเล็บ = ต่ำสุด–สูงสุด · กดแถวเพื่อกรอง</p>
+      <div id="cOil"></div></section>
+    <div class="w4 col2">
+      <section class="panel"><div class="ph"><h3>สัดส่วนตามระยะทาง</h3></div><p class="hint">จากคอลัมน์ <b>สายงาน</b> ในชีต · กดสีเพื่อกรอง</p><div id="cClass"></div></section>
+      <section class="panel"><div class="ph"><h3>จำนวนเที่ยวตามชนิดน้ำมัน</h3></div><p class="hint">แต่ละชนิดวิ่งกี่เที่ยวในช่วงวันที่ที่เลือก</p><div id="cOilN"></div></section>
+    </div>
+    <section class="panel w12"><div class="ph"><h3>สรุปตามชนิดน้ำมัน</h3><span class="sub">นาที</span></div><p class="hint">เวลารอและเวลาโหลด: ต่ำสุด / สูงสุด / เฉลี่ย ของน้ำมันแต่ละชนิด · กดหัวคอลัมน์เพื่อเรียง · กดชื่อน้ำมันเพื่อกรอง</p>
+      <div class="tw" style="max-height:none"><table><thead id="hOil"></thead><tbody id="tOil"></tbody></table></div></section>
+    <section class="panel w12 fillp"><div class="ph"><h3 id="stackO"></h3><span class="sub">นาที (เฉลี่ย)</span></div><div id="cOrigin"></div></section>
+    <section class="panel w12"><div class="ph"><h3 id="sumO"></h3><span class="sub">นาที</span></div><p class="hint">ต่ำสุด / สูงสุด / เฉลี่ย · กดหัวคอลัมน์เพื่อเรียง · กดชื่อเพื่อกรอง</p>
+      <div class="tw" style="max-height:none"><table><thead id="hOrigin"></thead><tbody id="tOrigin"></tbody></table></div></section>
+    <section class="panel w6"><div class="ph"><h3>ผ่านมาตรฐานแต่ละขั้นตอน</h3><span class="sub" id="stageSub"></span></div><p class="hint">จากคอลัมน์สถานะ Pass / No pass ในชีต · ตัวเลข = % ที่ผ่าน</p><div id="cStage"></div></section>
+    <section class="panel w6"><div class="ph"><h3 id="destT"></h3><span class="sub">นาที</span></div><p class="hint" id="destH"></p><div id="cDest"></div></section>
+  </div>
+</main>
+<div id="tip"></div>
+<script>
+let REP = null, SRC = 'pump';
+const XF = {dest: ''};
+const SELMAP = {oil: 'fOil', origin: 'fOrigin', line: 'fLine', status: 'fStatus'};
+const FNAME = {oil: 'น้ำมัน', origin: 'ต้นทาง', line: 'สาย', status: 'On Time', dest: 'ปลายทาง'};
+const CLS = [['สายใกล้', '#1baf7a'], ['สายกลาง', '#eda100'], ['สายไกล', '#6250d6']];
+const CAT = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948', '#5b6b82'];
+const SORTS = {oil: {k: '', dir: 1}, origin: {k: '', dir: 1}};
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function iso(d){ return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function dmy(s){ return s ? s.slice(8, 10) + '/' + s.slice(5, 7) + '/' + s.slice(0, 4) : ''; }
+function cm(v){ return v == null ? null : Math.ceil(Number(v) - 1e-9) + 0; }
+function num(v, d){ if(v == null) return '–'; if(d == null) return cm(v).toLocaleString('en-US'); return Number(v).toLocaleString('en-US', {maximumFractionDigits: d}); }
+function hm(v){ if(v == null) return ''; const m = cm(v); return m >= 60 ? '≈ ' + Math.floor(m / 60) + ' ชม. ' + (m % 60) + ' นาที' : ''; }
+function sub2(what, v){ return what + (hm(v) ? ' · ' + hm(v) : ''); }
+function getF(k){ return SELMAP[k] ? document.getElementById(SELMAP[k]).value : XF[k]; }
+function setF(k, v){ if(SELMAP[k]) document.getElementById(SELMAP[k]).value = v; else XF[k] = v; }
+function fill(id, vals, label){
+  const el = document.getElementById(id), cur = el.value;
+  el.innerHTML = '<option value="">' + label + ': ทั้งหมด</option>' + vals.map(v => '<option>' + esc(v) + '</option>').join('');
+  el.value = vals.indexOf(cur) >= 0 ? cur : '';
+}
+function tile(label, value, unit, sub, color, dl){
+  return '<div class="tile"><div class="l"><i class="key" style="background:' + color + '"></i>' + label + '</div><div class="v">' + value + (unit ? '<small>' + unit + '</small>' : '') + '</div>' +
+    (sub ? '<div class="s">' + sub + '</div>' : '') + (dl || '') + '</div>';
+}
+function delta(cur, prev, unit, better){
+  if(!REP.prev || cur == null || prev == null) return '';
+  const d = cm(cur) - cm(prev), tip = esc('ช่วงก่อน ' + num(prev) + unit);
+  if(d === 0) return '<div class="dl same" data-tip="' + tip + '">เท่าเดิม</div>';
+  const c = better === 'low' ? (d < 0 ? 'good' : 'bad') : 'nt';
+  return '<div class="dl ' + c + '" data-tip="' + tip + '">' + (d > 0 ? 'เพิ่มขึ้น ' : 'ลดลง ') + Math.abs(d).toLocaleString('en-US') + unit + '</div>';
+}
+function oilCol(o){ const i = (REP.oils || []).indexOf(o); return i >= 0 ? CAT[i] : '#9ca3af'; }
+function rangeText(){ return REP.from === REP.to ? dmy(REP.from) : dmy(REP.from) + ' – ' + dmy(REP.to); }
+function drawTiles(){
+  const k = REP.kpi, pk = REP.prev.kpi, w = REP.words, judged = k.pass + k.delay, pct = judged ? k.pass / judged * 100 : null, tgt = REP.target;
+  document.getElementById('cmpNote').textContent = 'เพิ่มขึ้น / ลดลง = เทียบกับช่วงก่อน: ' + (REP.prev.from === REP.prev.to ? dmy(REP.prev.from) : dmy(REP.prev.from) + ' – ' + dmy(REP.prev.to));
+  const seg = (name, n, bg, fg) => n ? '<i data-k="status" data-v="' + name + '" data-tip="' + esc(name + ' ' + n + ' drop (' + Math.round(n / judged * 100) + '%)') + '" style="flex:' + n + ' 1 0;background:' + bg + ';color:' + fg + '"><b>' + num(n, 0) + '</b></i>' : '';
+  document.getElementById('tiles').innerHTML =
+    '<div class="tile hero"><div class="l">On Time · ' + rangeText() + '</div>' +
+      '<div class="v">' + (pct == null ? '–' : Math.round(pct * 10) / 10 + '%') + '<small>จาก ' + num(judged, 0) + ' drop ที่มีผลในชีต</small></div>' +
+      '<div class="pbar">' + (judged ? seg('PASS', k.pass, 'var(--good)', '#0b0b0b') + seg('Delay', k.delay, 'var(--crit)', '#fff') : '<i style="flex:1;background:var(--track)"></i>') + '</div>' +
+      '<div class="leg2"><span data-k="status" data-v="PASS"><i class="key" style="background:var(--good)"></i>PASS <b>' + num(k.pass, 0) + '</b><em>' + (judged ? Math.round(k.pass / judged * 100) + '%' : '') + '</em></span>' +
+      '<span data-k="status" data-v="Delay"><i class="key" style="background:var(--crit)"></i>Delay <b>' + num(k.delay, 0) + '</b><em>' + (judged ? Math.round(k.delay / judged * 100) + '%' : '') + '</em></span></div>' +
+      (pct == null ? '' : '<div class="dl ' + (pct >= tgt ? 'good' : 'bad') + '">' + (pct >= tgt ? '✓ ผ่านเป้า ' : '⚠ ต่ำกว่าเป้า ') + tgt + '%</div>') +
+      '<div class="s" style="margin-top:6px">ผล PASS / Delay จากคอลัมน์ On Time ในชีต · <b>เป้า ' + tgt + '% ขึ้นไป</b></div></div>' +
+    tile('จำนวนเที่ยว', num(k.trips, 0), '', rangeText(), '#2a78d6', delta(k.trips, pk.trips, ' เที่ยว', '')) +
+    tile('งานทั้งหมด (drop)', num(REP.n_rows, 0), '', 'มีผล On Time ' + num(judged, 0), '#6250d6', delta(REP.n_rows, REP.prev.n_rows, ' drop', '')) +
+    tile(w.wait + ' (เฉลี่ย)', num(k.wait), 'นาที', sub2('ก่อนเริ่มโหลด', k.wait), '#7c5cd6', delta(k.wait, pk.wait, ' นาที', 'low')) +
+    tile('โหลดสินค้า (เฉลี่ย)', num(k.load), 'นาที', sub2('เริ่มโหลด → โหลดเสร็จ', k.load), '#d6487f', delta(k.load, pk.load, ' นาที', 'low')) +
+    tile(w.travel + ' (เฉลี่ย)', num(k.travel), 'นาที', hm(k.travel), '#1baf7a', delta(k.travel, pk.travel, ' นาที', 'low')) +
+    tile(w.unload + ' (เฉลี่ย)', num(k.unload), 'นาที', hm(k.unload), '#eda100', delta(k.unload, pk.unload, ' นาที', 'low'));
+}
+function drawStack(el, list, key, waitWord){
+  list = list.filter(o => o.wait.n || o.load.n);
+  if(!list.length){ document.getElementById(el).innerHTML = '<div class="empty">ไม่มีข้อมูลเวลารอ/โหลด</div>'; return; }
+  const tot = o => (cm(o.wait.avg) || 0) + (cm(o.load.avg) || 0), mx = Math.max.apply(null, list.map(tot).concat([1])), sel = getF(key);
+  const seg = (c, v) => { const p = v / mx * 100; return v ? '<div class="osg ' + c + '" style="width:' + p + '%">' + (p > 9 ? num(v) : '') + '</div>' : ''; };
+  document.getElementById(el).innerHTML = '<div class="oc">' + list.map(o => {
+    const a = o.wait, b = o.load, t = tot(o);
+    return '<div class="orow' + (sel === o.name ? ' on' : '') + '" data-k="' + key + '" data-v="' + esc(o.name) + '">' +
+      '<div><div class="on1">' + esc(o.name) + '</div><div class="on2">' + num(o.trips, 0) + ' เที่ยว</div></div>' +
+      '<div class="obar"><div class="otr">' + seg('w', a.avg) + seg('l', b.avg) + '</div>' +
+        '<div class="omm"><span class="w">' + waitWord + ' <b>' + num(a.avg) + '</b> <small>(' + num(a.min) + '–' + num(a.max) + ')</small></span>' +
+        '<span class="l">โหลด <b>' + num(b.avg) + '</b> <small>(' + num(b.min) + '–' + num(b.max) + ')</small></span></div></div>' +
+      '<div class="oav"><b>' + num(t) + '</b> นาที<small>รวมที่ต้นทาง' + (hm(t) ? ' ' + hm(t) : '') + '</small></div></div>';
+  }).join('') + '</div>';
+}
+function drawClass(){
+  const m = {}; REP.by_class.forEach(c => { m[c.cls] = c.n; });
+  const tot = REP.by_class.reduce((a, c) => a + c.n, 0), el = document.getElementById('cClass');
+  if(!tot){ el.innerHTML = '<div class="empty">ไม่มีข้อมูล</div>'; return; }
+  const parts = CLS.filter(c => m[c[0]]), sel = getF('line');
+  el.innerHTML = '<div class="stack">' + parts.map(c => '<i data-k="line" data-v="' + c[0] + '" data-tip="' + c[0] + ': ' + m[c[0]] + ' (' + Math.round(m[c[0]] / tot * 100) + '%)" style="flex:' + m[c[0]] + ';background:' + c[1] + '"></i>').join('') + '</div>' +
+    '<div class="clist">' + parts.map(c => '<div class="row' + (sel === c[0] ? ' on' : '') + '" data-k="line" data-v="' + c[0] + '"><span class="sw" style="background:' + c[1] + '"></span><span>' + c[0] +
+      '</span><span class="n">' + num(m[c[0]], 0) + '</span><span class="p">' + Math.round(m[c[0]] / tot * 100) + '%</span></div>').join('') + '</div>';
+}
+function bars(el, list, label, val, unit, key, color, tip){
+  if(!list.length){ document.getElementById(el).innerHTML = '<div class="empty">ไม่มีข้อมูล</div>'; return; }
+  const mx = Math.max.apply(null, list.map(val).concat([1])), sel = key ? getF(key) : '';
+  document.getElementById(el).innerHTML = '<div class="bars">' + list.map(x => {
+    const v = val(x), attrs = key ? ' data-k="' + key + '" data-v="' + esc(label(x)) + '"' : '';
+    return '<div class="brow' + (sel && sel === label(x) ? ' on' : '') + '" style="--oc:' + color(x) + '"' + attrs + ' data-tip="' + esc(tip(x)) + '">' +
+      '<div class="blab" title="' + esc(label(x)) + '"><i></i>' + esc(label(x)) + '</div><div class="btrack"><div class="bfill" style="width:' + Math.max(0.5, v / mx * 100) + '%"></div></div>' +
+      '<div class="bval"><b>' + num(v) + '</b>' + unit + '</div></div>';
+  }).join('') + '</div>';
+}
+const SCOLS = [['name', 'ชื่อ'], ['trips', 'เที่ยว'], ['w.min', 'ต่ำสุด'], ['w.max', 'สูงสุด'], ['w.avg', 'เฉลี่ย'], ['l.min', 'ต่ำสุด'], ['l.max', 'สูงสุด'], ['l.avg', 'เฉลี่ย']];
+function cellVal(o, k){ return k === 'name' ? o.name : k === 'trips' ? o.trips : (k[0] === 'w' ? o.wait : o.load)[k.slice(2)]; }
+function drawTable(id, list, key, firstHead, waitWord){
+  const s = SORTS[id], rows = list.slice();
+  if(s.k) rows.sort((a, b) => {
+    const x = cellVal(a, s.k), y = cellVal(b, s.k);
+    if(x == null || y == null) return x == null ? (y == null ? 0 : 1) : -1;
+    return (typeof x === 'string' ? x.localeCompare(y, 'th') : x - y) * s.dir;
+  });
+  const hId = id === 'oil' ? 'hOil' : 'hOrigin', bId = id === 'oil' ? 'tOil' : 'tOrigin';
+  document.getElementById(hId).innerHTML = '<tr class="grp"><th colspan="2"></th><th colspan="3" class="gw">⏳ ' + esc(waitWord) + ' (นาที)</th><th colspan="3" class="gl">⛽ เวลาโหลด (นาที)</th></tr><tr>' +
+    SCOLS.map((c, i) => '<th class="cs' + (i ? ' n' : '') + (s.k === c[0] ? ' act' : '') + '" data-tbl="' + id + '" data-col="' + c[0] + '">' + (i ? c[1] : firstHead) + '<span class="ar">' + (s.k === c[0] ? (s.dir > 0 ? '▲' : '▼') : '⇅') + '</span></th>').join('') + '</tr>';
+  document.getElementById(bId).innerHTML = rows.map(o => '<tr><td class="k" data-k="' + key + '" data-v="' + esc(o.name) + '">' + esc(o.name) + '</td><td class="n">' + num(o.trips, 0) + '</td>' +
+    '<td class="n cw">' + num(o.wait.min) + '</td><td class="n cw">' + num(o.wait.max) + '</td><td class="n cw"><b>' + num(o.wait.avg) + '</b></td>' +
+    '<td class="n cl">' + num(o.load.min) + '</td><td class="n cl">' + num(o.load.max) + '</td><td class="n cl"><b>' + num(o.load.avg) + '</b></td></tr>').join('') || '<tr><td colspan="8" class="empty">ไม่มีข้อมูล</td></tr>';
+}
+function drawDest(){
+  const TOP = 12, w = REP.words, list = REP.by_dest.slice(0, TOP);
+  document.getElementById('destT').textContent = w.unload + ' แยกตาม' + w.dest + ' (เฉลี่ย)';
+  document.getElementById('destH').innerHTML = 'เรียงจากนานสุดลงมา · กดชื่อเพื่อกรอง' + (REP.by_dest.length > TOP ? ' · แสดง ' + TOP + ' อันดับแรกจาก ' + num(REP.by_dest.length, 0) : '');
+  bars('cDest', list, x => x.dest, x => x.unload, ' นาที', 'dest', () => '#2a78d6', x => x.dest + ' · เฉลี่ย ' + num(x.unload) + ' นาที · ' + x.n + ' drop');
+}
+function drawStage(){
+  const list = REP.stages.filter(s => s.pass + s.fail > 0).map(s => Object.assign({pct: s.pass / (s.pass + s.fail) * 100}, s));
+  document.getElementById('stageSub').textContent = rangeText();
+  bars('cStage', list, x => x.stage, x => x.pct, '%', '', x => x.pct >= REP.target ? '#1baf7a' : '#e34948', x => x.stage + ' · ผ่าน ' + num(x.pass, 0) + ' · ไม่ผ่าน ' + num(x.fail, 0));
+}
+function drawActive(){
+  const keys = Object.keys(FNAME).filter(k => getF(k));
+  document.getElementById('active').innerHTML = keys.map(k => '<button class="chip f" data-k="' + k + '" data-v="' + esc(getF(k)) + '">' + FNAME[k] + ': ' + esc(getF(k)) + ' ✕</button>').join('') +
+    (keys.length ? '<button class="chip" id="clr">ล้างตัวกรอง</button>' : '');
+  const c = document.getElementById('clr');
+  if(c) c.onclick = () => { keys.forEach(k => setF(k, '')); load(); };
+}
+function render(){
+  const w = REP.words;
+  document.getElementById('title').textContent = 'รายงาน ' + REP.label + ' PTGLG';
+  document.getElementById('stamp').textContent = 'ข้อมูลล่าสุดในชีต ' + dmy(REP.latest) + ' · อ่านเมื่อ ' + new Date(REP.read_at * 1000).toLocaleTimeString('th-TH', {hour: '2-digit', minute: '2-digit'});
+  document.getElementById('lgW').textContent = w.wait;
+  document.getElementById('stackT').textContent = 'เวลารอ + โหลด แยกตามชนิดน้ำมัน';
+  document.getElementById('stackO').textContent = 'เวลารอ + โหลด แยกตาม' + w.origin;
+  document.getElementById('sumO').textContent = 'สรุปตาม' + w.origin;
+  fill('fOil', REP.oils, 'น้ำมัน'); fill('fOrigin', REP.origins, w.origin); fill('fLine', REP.lines, 'สาย');
+  FNAME.origin = w.origin; FNAME.dest = w.dest;
+  drawActive(); drawTiles();
+  drawStack('cOil', REP.by_oil, 'oil', 'รอ');
+  drawClass();
+  bars('cOilN', REP.by_oil.filter(o => o.trips), x => x.name, x => x.trips, ' เที่ยว', 'oil', x => oilCol(x.name), x => x.name + ': ' + num(x.trips, 0) + ' เที่ยว');
+  drawTable('oil', REP.by_oil, 'oil', 'ชนิดน้ำมัน', w.wait);
+  drawStack('cOrigin', REP.by_origin, 'origin', 'รอ');
+  drawTable('origin', REP.by_origin, 'origin', w.origin, w.wait);
+  drawStage(); drawDest();
+}
+function markPreset(){
+  if(!REP) return;
+  const f = document.getElementById('dFrom').value, t = document.getElementById('dTo').value;
+  document.querySelectorAll('#presets button').forEach(b => { const r = presetRange(b.dataset.p); b.classList.toggle('on', r[0] === f && r[1] === t); });
+  document.querySelectorAll('#srcSeg button').forEach(b => b.classList.toggle('on', b.dataset.s === SRC));
+}
+function presetRange(p){
+  const z = new Date(REP.latest + 'T00:00:00'), a = new Date(z);
+  if(p === 'm') a.setDate(1); else a.setDate(a.getDate() - (Number(p) - 1));
+  return [iso(a), iso(z)];
+}
+async function load(fresh){
+  const m = document.getElementById('main'), err = document.getElementById('err'), f = document.getElementById('dFrom').value, t = document.getElementById('dTo').value;
+  const q = new URLSearchParams({src: SRC});
+  if(f) q.set('from', f);
+  if(t) q.set('to', t);
+  Object.keys(FNAME).forEach(k => { if(getF(k)) q.set(k, getF(k)); });
+  if(fresh) q.set('fresh', '1');
+  m.classList.add('busy'); err.hidden = true;
+  try{
+    const res = await fetch('/api/report/fuel?' + q.toString()), j = await res.json();
+    if(!res.ok) throw new Error(j.detail || 'โหลดรายงานไม่สำเร็จ');
+    REP = j;
+    document.getElementById('dFrom').value = j.from; document.getElementById('dTo').value = j.to;
+    render(); markPreset();
+  }catch(e){ err.textContent = e.message; err.hidden = false; }
+  m.classList.remove('busy');
+}
+document.addEventListener('click', e => {
+  const th = e.target.closest('th.cs');
+  if(th){ const s = SORTS[th.dataset.tbl], c = th.dataset.col; if(s.k === c) s.dir = -s.dir; else { s.k = c; s.dir = 1; } render(); return; }
+  const n = e.target.closest('[data-k]');
+  if(n){ const k = n.dataset.k, v = n.dataset.v; setF(k, getF(k) === v ? '' : v); load(); }
+});
+const TIP = document.getElementById('tip');
+document.addEventListener('mousemove', e => {
+  const n = e.target.closest && e.target.closest('[data-tip]');
+  if(!n){ TIP.style.display = 'none'; return; }
+  TIP.textContent = n.dataset.tip; TIP.style.display = 'block';
+  TIP.style.left = Math.min(e.clientX + 14, innerWidth - TIP.offsetWidth - 8) + 'px'; TIP.style.top = (e.clientY + 14) + 'px';
+});
+document.querySelectorAll('#srcSeg button').forEach(b => { b.onclick = () => {
+  SRC = b.dataset.s; Object.keys(FNAME).forEach(k => setF(k, ''));
+  document.getElementById('dFrom').value = ''; document.getElementById('dTo').value = ''; load();
+}; });
+document.querySelectorAll('#presets button').forEach(b => { b.onclick = () => {
+  if(!REP) return;
+  const r = presetRange(b.dataset.p); document.getElementById('dFrom').value = r[0]; document.getElementById('dTo').value = r[1]; load();
+}; });
+document.getElementById('go').onclick = () => load();
+['fOil', 'fOrigin', 'fLine', 'fStatus'].forEach(id => { document.getElementById(id).onchange = () => load(); });
+document.getElementById('refresh').onclick = async () => {
+  const b = document.getElementById('refresh');
+  b.disabled = true; b.textContent = '⏳ กำลังอ่านชีต…';
+  try{ await load(true); } finally{ b.disabled = false; b.textContent = '🔄 รีเฟรช'; }
+};
+let H2I = null;
+function loadH2I(){
+  if(H2I) return H2I;
+  H2I = new Promise((ok, bad) => {
+    const sc = document.createElement('script');
+    sc.src = 'https://cdn.jsdelivr.net/npm/html-to-image@1.11.11/dist/html-to-image.js';
+    sc.integrity = 'sha384-UbfRVKN3/elS1r7JcK2FhmPP+KlJ4CvYwbyYD7tH+uTkbT9bNJr9eJeQ0FoFbAgz';
+    sc.crossOrigin = 'anonymous';
+    sc.onload = () => ok(window.htmlToImage);
+    sc.onerror = () => { H2I = null; bad(new Error('โหลดตัวแคปไม่ได้')); };
+    document.head.appendChild(sc);
+  });
+  return H2I;
+}
+document.getElementById('snap').onclick = async () => {
+  if(!REP) return;
+  const b = document.getElementById('snap'), main = document.getElementById('main');
+  b.disabled = true; b.textContent = '⏳ กำลังแคป…';
+  const cap = document.createElement('div'); cap.className = 'snapcap';
+  cap.innerHTML = '<b>รายงาน ' + esc(REP.label) + ' PTGLG · ' + rangeText() + '</b><span>แคปเมื่อ ' + new Date().toLocaleString('th-TH', {dateStyle: 'short', timeStyle: 'short'}) + '</span>';
+  main.insertBefore(cap, main.firstChild);
+  const hide = [...main.querySelectorAll('[data-nosnap]')].filter(e => !e.hidden);
+  hide.forEach(e => e.hidden = true);
+  try{
+    const lib = await loadH2I();
+    let fontCss = '';
+    try{ fontCss = await lib.getFontEmbedCSS(main); }catch(e){}
+    const blob = await lib.toBlob(main, {pixelRatio: 2, backgroundColor: getComputedStyle(document.body).backgroundColor, fontEmbedCSS: fontCss || undefined, skipFonts: !fontCss});
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'PTGLG_' + REP.src + '_' + REP.from + '.png';
+    document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+  }catch(e){
+    alert('แคปไม่สำเร็จ: ' + (e && e.message ? e.message : e));
+  }finally{
+    cap.remove(); hide.forEach(e => e.hidden = false); b.disabled = false; b.textContent = '📷 แคปส่ง';
+  }
+};
+load();
+</script>
+</body></html>
+""".replace("__REPORT_CSS__", re.search(r"<style>.*?</style>", REPORT_HTML, re.S).group(0))
+
+
 def _themed(html: str) -> str:
     """สีหลักตายตัว → ตัวแปรธีม (ค่าสำรอง = สีเดิม) แล้วใส่ตัวเลือกธีมก่อน </head> · --acc/--tr คือค่ากำหนดสีของหน้าเอง ไม่แตะ"""
     html = re.sub(r"(?<!--acc:)(?<!--tr:)#2563eb", "var(--acc,#2563eb)", html, flags=re.I)
     html = re.sub(r"#1d4ed8", "var(--acc2,#1d4ed8)", html, flags=re.I)
     html = re.sub(r"(?<!--tr-bg:)#(eff6ff|eaf1fe|dbeafe)", lambda m: f"var(--acc-soft,{m.group(0)})", html, flags=re.I)
-    return html.replace("</head>", THEME_HEAD + "</head>", 1)
+    # เมนูบนมือถือมี 6 หน้าแล้ว ปัดแถบเมนูซ้าย-ขวาได้ หน้าเว็บจะไม่ล้นจอ
+    nav_fix = "<style>@media (max-width:820px){.side{overflow-x:auto}.side .menu{flex:0 0 auto}}</style>"
+    return html.replace("</head>", THEME_HEAD + nav_fix + "</head>", 1)
 
 
-for _name in ("USERS_HTML", "LOGIN_HTML", "SETTINGS_HTML", "REPORT_HTML", "READY_HTML", "PLAN_HTML", "DASHBOARD_HTML"):
+for _name in ("USERS_HTML", "LOGIN_HTML", "SETTINGS_HTML", "REPORT_HTML", "FUEL_HTML", "READY_HTML", "PLAN_HTML", "DASHBOARD_HTML"):
     globals()[_name] = _themed(globals()[_name])
 
 # Vercel entry point
