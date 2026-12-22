@@ -9621,6 +9621,9 @@ document.addEventListener('keydown', e => { if(e.key === 'Escape' && !document.g
 const AHONLY = document.body.dataset.ahtab || '';      // หน้า คนพร้อมรับงาน / รถพร้อมใช้: ตารางสถานะเต็มหน้า ไม่มีปุ่มปิด
 if(AHONLY === 'hours') setTimeout(() => {               // หน้า ⏱ ชั่วโมงขับ/ทำงาน: มีแต่กล่องชั่วโมง (ไม่โหลดตารางสถานะ/เอกสาร)
   document.title = 'ชั่วโมงขับ/ทำงาน พขร — Gasbulk Track PTGLG';
+  const wk = document.createElement('div'); wk.id = 'wkBox'; wk.className = 'dpwrap'; wk.dataset.k = todayISO() + '|';
+  document.body.appendChild(wk);
+  loadWeek(todayISO(), '');                   // สรุป 7 วัน โหลดคู่กันไปเลย ไม่ต้องรอตารางรายวัน (อันไหนช้า/พัง อีกอันยังขึ้น)
   loadHours(todayISO(), true);
 }, 0);
 else if(AHONLY) setTimeout(() => {                         // รอให้ตัวแปรทั้งไฟล์ประกาศครบก่อน (CARS / AH_TAB อยู่ด้านล่าง)
@@ -9628,7 +9631,11 @@ else if(AHONLY) setTimeout(() => {                         // รอให้ต
   document.title = (AHONLY === 'car' ? 'ข้อมูลรถ' : 'ข้อมูลพขร') + ' — Gasbulk Track PTGLG';
   (CARS ? Promise.resolve() : loadCars()).then(() => openAhead(todayISO())).then(() => { if(AHONLY === 'car') loadDepot(); else loadDocs(); });
 }, 0);
-async function loadHours(d, go){
+async function loadHours(d, go){               // ครอบไว้: ถ้าวาดตารางพังกลางทาง ให้ขึ้นข้อความ ไม่ค้างที่ "กำลังคำนวณ"
+  try{ await loadHours0(d, go); }
+  catch(e){ const b = document.getElementById('hrsBox'); if(b) b.innerHTML = '<div class="bx"><p style="color:#b91c1c">แสดงชั่วโมงขับไม่ได้ — ' + esc(e && e.message || e) + '</p></div>'; console.error(e); }
+}
+async function loadHours0(d, go){
   let box = document.getElementById('hrsBox');
   if(!box){ box = document.createElement('div'); box.id = 'hrsBox'; box.className = 'dpwrap'; document.body.appendChild(box); }
   d = d || (box.dataset.d || todayISO()); box.dataset.d = d;
@@ -9690,6 +9697,10 @@ async function loadHours(d, go){
   };
 }
 async function loadWeek(end, AR){
+  try{ await loadWeek0(end, AR); }
+  catch(e){ const b = document.getElementById('wkBox'); if(b) b.innerHTML = '<div class="bx"><p style="color:#b91c1c">แสดงสรุป 7 วันไม่ได้ — ' + esc(e && e.message || e) + '</p></div>'; console.error(e); }
+}
+async function loadWeek0(end, AR){
   const wk = document.getElementById('wkBox'); if(!wk) return;
   wk.innerHTML = '<div class="bx"><p class="mut">⏳ กำลังรวม 7 วันย้อนหลัง…</p></div>';
   let j; try{ const r = await fetch('/api/plan/drive-week?end=' + end); j = await r.json(); if(!r.ok) throw new Error(j.detail || r.status); }
