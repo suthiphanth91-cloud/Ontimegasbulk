@@ -1613,6 +1613,8 @@ def _prefetch_routes(trips, api_budget, ptgl_map, dest_map, is_today) -> None:
 
 # ─── ENDPOINT ────────────────────────────────────────────────────────────────
 
+STOP_MAX_TRUST = 24 * 60   # จอดนานกว่านี้ = ข้อมูลวิ่งล่าสุดเก่า (ไม่มีบัตรเสียบ) ไม่เอามาเตือน
+DEPOT_STOP_KM = 1.0        # จอดในคลัง = ห่างคลังไม่เกินนี้ (ลานจอดของเราบางแห่งอยู่ใกล้คลังไม่ถึง 3 กม.)
 STOP_MIN_SHOW = 10          # จอดนิ่งน้อยกว่านี้ไม่ต้องส่งไปหน้าเว็บ (เกณฑ์แจ้งเตือนจริงตั้งที่หน้า ⚙️ ตั้งค่า)
 _avg_cache: dict[str, tuple[float, dict]] = {}
 
@@ -1693,8 +1695,8 @@ def _mark_stops(trips: list, results: list, ptgl_map: dict, dest_map: dict) -> N
         if not last:
             continue
         stop = int((now_ms - last) // 60000)
-        if stop < STOP_MIN_SHOW:
-            continue
+        if stop < STOP_MIN_SHOW or stop > STOP_MAX_TRUST:
+            continue                                  # เกิน 24 ชม. = ไม่มีบัตรเสียบ/ข้อมูลเก่า เชื่อไม่ได้
         near = lambda c: bool(c) and _haversine_km(pos["lat"], pos["lng"], c[0], c[1]) <= NEAR_DEST_KM
         idxs.sort(key=lambda i: (_to_mins(trips[i]["sched_time"]) or 0, int(_extract_car_no(trips[i]["drop"]) or 0)))
         open_ = [i for i in idxs if results[i].status != "arrived" and not trips[i]["leave"]]
@@ -1704,8 +1706,13 @@ def _mark_stops(trips: list, results: list, ptgl_map: dict, dest_map: dict) -> N
                 at_i, where = i, "dest"
                 break
         if not where and open_:
-            if any(near(DEPOTS.get(trips[i]["source"])) for i in idxs):
-                at_i, where = open_[0], "depot"
+            dep_c = [DEPOTS.get(trips[i]["source"]) for i in idxs]
+            if any(near(c) for c in dep_c):
+                # ใกล้คลัง: เตือนเฉพาะคันที่เข้าคิวคลังแล้ว (AB) ยังไม่ออก และอยู่ห่างคลังไม่เกิน 1 กม.
+                # (จอดที่ลานของเราใกล้คลัง/รองานพรุ่งนี้ ไม่ใช่การจอดในคลังนาน)
+                in_q = [i for i in open_ if trips[i]["yard_time"] and not trips[i]["depart"]]
+                if in_q and any(c and _haversine_km(pos["lat"], pos["lng"], c[0], c[1]) <= DEPOT_STOP_KM for c in dep_c):
+                    at_i, where = in_q[0], "depot"
             elif any(trips[i]["load_out"] or trips[i]["depart"] for i in idxs):
                 at_i, where = open_[0], "route"
         if at_i is None:
@@ -7008,7 +7015,7 @@ def _manual_html() -> str:
     return head + MANUAL_BODY
 
 
-MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr><tr><th>🔔 แจ้งเตือนจอดนาน</th><td><div class="fl"><span class="st">เวลารถวิ่งล่าสุด (แท็บ ช่วงเวลาขับ ทุก 5 นาที)</span><span class="ar">➜</span><span class="st">จอดนิ่ง = ตอนนี้ − วิ่งล่าสุด</span><span class="ar">➜</span><span class="st">ดูว่าจอดที่ไหน</span><span class="ar">➜</span><span class="st">เกินเกณฑ์ = 🔔</span></div>① จอดกลางทาง (นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว) เกิน 30 นาที · ② จอดในคลัง (ห่างคลังไม่เกิน 3 กม. ยังมีงานค้าง) เกิน 110 นาที · ③ จุดส่ง (ห่างลูกค้าไม่เกิน 3 กม. ยังไม่มีเวลาออก AG) เกิน 20 นาที หรือเกินค่าเฉลี่ยของลูกค้านั้น (ถึง→ออก 30 วัน) ถ้ามากกว่า · ปรับเกณฑ์ที่ ⚙️ ตั้งค่า · กดกระดิ่ง 🔔 มุมขวาบน = ดูรายการ กดชื่อรถ = กรองตารางหาคันนั้น</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ) · บรรทัดล่างบอกว่าในนั้นเป็นโหลดเก็บกี่เที่ยว</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
+MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr><tr><th>🔔 แจ้งเตือนจอดนาน</th><td><div class="fl"><span class="st">เวลารถวิ่งล่าสุด (แท็บ ช่วงเวลาขับ ทุก 5 นาที)</span><span class="ar">➜</span><span class="st">จอดนิ่ง = ตอนนี้ − วิ่งล่าสุด</span><span class="ar">➜</span><span class="st">ดูว่าจอดที่ไหน</span><span class="ar">➜</span><span class="st">เกินเกณฑ์ = 🔔</span></div>① จอดกลางทาง (นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว) เกิน 30 นาที · ② จอดในคลัง (เข้าคิวคลังแล้ว ยังไม่ออก ห่างคลังไม่เกิน 1 กม.) เกิน 110 นาที · ③ จุดส่ง (ห่างลูกค้าไม่เกิน 3 กม. ยังไม่มีเวลาออก AG) เกิน 20 นาที หรือเกินค่าเฉลี่ยของลูกค้านั้น (ถึง→ออก 30 วัน) ถ้ามากกว่า · จอดเกิน 24 ชม. ไม่เตือน (ไม่มีบัตรเสียบ ข้อมูลเก่า) · มีคันใหม่ = เสียงดัง (ปิดได้ที่ 🔇 ในกระดิ่ง) · ปรับเกณฑ์ที่ ⚙️ ตั้งค่า · กดกระดิ่ง 🔔 มุมขวาบน = ดูรายการ กดชื่อรถ = กรองตารางหาคันนั้น</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ) · บรรทัดล่างบอกว่าในนั้นเป็นโหลดเก็บกี่เที่ยว</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
 
 
 @app.get("/manual", response_class=HTMLResponse, include_in_schema=False)
@@ -7431,6 +7438,12 @@ SETTINGS_HTML = """<!doctype html>
       <span>จอดในคลัง <input id="alDepot" type="number" min="5" style="width:70px"></span>
       <span>จุดส่ง <input id="alDest" type="number" min="5" style="width:70px"> <small>(ถ้าลูกค้ามีค่าเฉลี่ยมากกว่า ใช้ค่าเฉลี่ย)</small></span>
     </div>
+    <label>🔊 เสียงเตือนเมื่อมีรถคันใหม่จอดเกินเกณฑ์ (หน้าเช็กรถ)</label>
+    <div class="btns" id="sndBtns">
+      <button type="button" class="pbtn" data-v="1">🔊 เปิดเสียง</button>
+      <button type="button" class="pbtn" data-v="0">🔇 ปิดเสียง</button>
+      <button type="button" class="pbtn" id="sndTest">▶ ทดสอบเสียง</button>
+    </div>
     <label>บันทึกสถานะที่แก้ไข (จากปุ่มอัปเดตสถานะ) ลง Sheet ทุก</label>
     <div class="btns" id="svBtns">
       <button type="button" class="pbtn" data-v="5">5 นาที</button>
@@ -7468,6 +7481,22 @@ SETTINGS_HTML = """<!doctype html>
   const ft = document.getElementById('ft');
   let ivValue = localStorage.getItem('gb_interval') || '30';
   ft.value = localStorage.getItem('gb_filter') || 'hour';
+  let sndValue = localStorage.getItem('gb_al_sound') === '0' ? '0' : '1';
+  const sndBtns = document.querySelectorAll('#sndBtns .pbtn[data-v]');
+  function paintSnd(){ sndBtns.forEach(b => b.classList.toggle('on', b.dataset.v === sndValue)); }
+  paintSnd();
+  sndBtns.forEach(b => b.onclick = () => { sndValue = b.dataset.v; paintSnd(); });
+  document.getElementById('sndTest').onclick = () => {
+    try{
+      const A = new (window.AudioContext || window.webkitAudioContext)();
+      [0, 0.25].forEach((d, i) => {
+        const o = A.createOscillator(), g = A.createGain(), t0 = A.currentTime + d;
+        o.type = 'sine'; o.frequency.value = i ? 1175 : 880;
+        g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.35, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+        o.connect(g); g.connect(A.destination); o.start(t0); o.stop(t0 + 0.25);
+      });
+    }catch(e){}
+  };
   const AL_IN = {alRoute: ['gb_al_route', '30'], alDepot: ['gb_al_depot', '110'], alDest: ['gb_al_dest', '20']};
   Object.keys(AL_IN).forEach(id => document.getElementById(id).value = localStorage.getItem(AL_IN[id][0]) || AL_IN[id][1]);
 
@@ -7490,6 +7519,7 @@ SETTINGS_HTML = """<!doctype html>
     localStorage.setItem('gb_interval', ivValue);
     localStorage.setItem('gb_filter',   ft.value);
     localStorage.setItem('gb_save_interval', svValue);
+    localStorage.setItem('gb_al_sound', sndValue);
     Object.keys(AL_IN).forEach(id => { const v = parseInt(document.getElementById(id).value, 10); if(v > 0) localStorage.setItem(AL_IN[id][0], String(v)); });
     document.getElementById('done').textContent = 'บันทึกแล้ว ✓';
     setTimeout(() => document.getElementById('done').textContent = '', 2000);
@@ -12175,7 +12205,9 @@ DASHBOARD_HTML = """<!doctype html>
   .albell b{position:absolute;top:-6px;right:-6px;background:#dc2626;color:#fff;font-size:11px;min-width:18px;height:18px;line-height:18px;border-radius:9px;padding:0 4px;text-align:center}
   .alpop{position:absolute;right:0;top:calc(100% + 6px);width:380px;max-height:70vh;overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.18);z-index:60;text-align:left}
   .alpop h4{margin:0;padding:10px 14px;font-size:14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center}
-  .alpop h4 button{margin-left:auto;font:inherit;font-size:12px;border:1px solid var(--line);background:var(--card);border-radius:7px;padding:3px 8px;cursor:pointer}
+  .alpop h4 #alSnd{margin-left:auto}
+  .alpop h4 #alAll{margin-left:0}
+  .alpop h4 button{font:inherit;font-size:12px;border:1px solid var(--line);background:var(--card);border-radius:7px;padding:3px 8px;cursor:pointer}
   .alit{display:block;width:100%;text-align:left;font:inherit;font-size:13px;line-height:1.5;padding:9px 14px;border:0;border-bottom:1px solid var(--line);background:none;cursor:pointer;color:inherit}
   .alit:hover{background:var(--hover,#f1f5f9)}
   .alit b{font-size:14px}
@@ -12726,11 +12758,38 @@ function alertOf(t){
           + (t.stop_at === 'dest' && t.dest_avg ? ' = ค่าเฉลี่ยลูกค้านี้' : '') + ')'};
 }
 
+// เสียงเตือน: ดังเมื่อมีรถ “คันใหม่” เข้าเกณฑ์ (คันเดิมไม่ดังซ้ำ) · จำในเครื่องรายวัน · เบราว์เซอร์ต้องคลิกหน้าเว็บก่อน 1 ครั้งถึงจะดังได้
+let SND = localStorage.getItem('gb_al_sound') !== '0';
+let AUDIO = null;
+document.addEventListener('click', () => { try{ AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)(); if(AUDIO.state === 'suspended') AUDIO.resume(); }catch(e){} }, {capture: true});
+function ding(){
+  try{
+    AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+    [0, 0.25].forEach((d, i) => {
+      const o = AUDIO.createOscillator(), g = AUDIO.createGain(), t0 = AUDIO.currentTime + d;
+      o.type = 'sine'; o.frequency.value = i ? 1175 : 880;
+      g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(0.35, t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+      o.connect(g); g.connect(AUDIO.destination); o.start(t0); o.stop(t0 + 0.25);
+    });
+  }catch(e){}
+}
+function dingNew(list){
+  const kk = 'gb_al_seen_' + curDate();
+  let seen = {};
+  try{ seen = JSON.parse(localStorage.getItem(kk) || '{}') || {}; }catch(e){}
+  let fresh = false;
+  list.forEach(t => { const k = t.car_no + '|' + t.stop_at + '|' + t.stop_since; if(!seen[k]){ seen[k] = 1; fresh = true; } });
+  try{ localStorage.setItem(kk, JSON.stringify(seen)); }catch(e){}
+  if(fresh && SND && curDate() === todayISO()) ding();
+}
+
 function paintBell(){                 // กระดิ่ง 🔔 บนหัวหน้า: จำนวน + รายการคันที่จอดเกินเกณฑ์
   const list = ALL.filter(alertOf).sort((a, b) => b.stop_min - a.stop_min);
   const n = document.getElementById('alN');
   n.hidden = !list.length; n.textContent = list.length;
+  dingNew(list);
   document.getElementById('alPop').innerHTML = '<h4>🔔 รถจอดนาน ' + list.length + ' คัน'
+    + '<button type="button" id="alSnd" title="เปิด/ปิดเสียงเมื่อมีคันใหม่">' + (SND ? '🔊 เสียงเปิด' : '🔇 เสียงปิด') + '</button>'
     + (list.length ? '<button type="button" id="alAll">ดูในตาราง</button>' : '') + '</h4>'
     + (list.length ? list.map(t => {
         const a = alertOf(t);
@@ -12745,6 +12804,7 @@ document.addEventListener('click', e => {
   const p = document.getElementById('alPop');
   if(p.hidden) return;
   const it = e.target.closest('.alit');
+  if(e.target.closest('#alSnd')){ SND = !SND; localStorage.setItem('gb_al_sound', SND ? '1' : '0'); if(SND) ding(); paintBell(); return; }
   if(it){ document.getElementById('q').value = it.dataset.car; p.hidden = true; setFilter('all'); return; }
   if(e.target.closest('#alAll')){ document.getElementById('q').value = ''; p.hidden = true; setFilter('alert'); return; }
   if(!e.target.closest('.alwrap')) p.hidden = true;
