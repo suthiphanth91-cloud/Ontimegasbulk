@@ -799,6 +799,8 @@ class TripOut(BaseModel):
     stop_at:      str             = ""     # route = กลางทาง · depot = ในคลัง/ลานคลัง · dest = ที่ลูกค้า
     stop_since:   str             = ""     # จอดตั้งแต่ HH:MM
     dest_avg:     Optional[int]   = None   # ลูกค้านี้ปกติอยู่กี่นาที (ถึง→ออก เฉลี่ย 30 วัน)
+    job:          str             = ""     # เลข JOB (คอลัมน์ B) — หลาย drop = 1 เที่ยว
+    job_status:   str             = ""     # สถานะของทั้งเที่ยว (ใช้นับการ์ดบนหัวหน้า)
     wrong_dest:   str             = ""     # stop_at = wrong → ชื่อลูกค้า (ในแท็บข้อมูลปลายทาง) ที่รถไปจอดอยู่ ไม่ใช่ลูกค้าตามแผน
 
 class SummaryResponse(BaseModel):
@@ -810,6 +812,8 @@ class SummaryResponse(BaseModel):
     late:       int
     pending:    int
     cancelled:  int = 0
+    stored:     int = 0                     # เที่ยวโหลดเก็บ (ไม่รวมใน total)
+    drops:      int = 0                     # จำนวนแถว (drop) — การ์ดนับเป็นเที่ยว (เลข JOB) ตามผู้ใช้ 2026-12-25
     trips:      list[TripOut]
 
 # ─── CACHE ───────────────────────────────────────────────────────────────────
@@ -1424,6 +1428,7 @@ def fetch_trips(target_date: str) -> list[dict]:
             "depart":     _cell_time(_cell(row, PLAN_DEPART)),     # AE ออกคลังจริง
             "arrive":     _cell_time(_cell(row, PLAN_ARRIVE)),     # AF ถึงจริง
             "leave":      _cell_time(_cell(row, PLAN_LEAVE)),      # AG ออกปลายทางจริง
+            "job":        _cell(row, 1) or f"{car_no}|{target_date}|{i}",   # B เลข JOB (ว่าง = นับแถวละเที่ยว เหมือนรายงาน On Time)
             "tms_filled": False,                                   # เติมจาก TMS ด้านล่าง
         })
     return trips
@@ -2018,16 +2023,38 @@ def get_trips(
     if is_today:
         _mark_stops(trips, results, ptgl_map, dest_map)
 
-    arrived    = sum(1 for r in results if r.status == "arrived")
-    in_transit = sum(1 for r in results if r.status in ("transit", "early"))
-    late       = sum(1 for r in results if r.status == "late")
-    pending    = sum(1 for r in results if r.status == "pending")
-    cancelled  = sum(1 for r in results if r.status == "cancelled")
+    # ─── นับเป็น “เที่ยว” (เลข JOB ไม่ซ้ำ) กติกาเดียวกับการ์ด จำนวนเที่ยว ในรายงาน On Time ───
+    #   แถวที่นับ = มีเบอร์รถ และช่อง AA ว่าง · โหลดเก็บแยกออก ไม่รวมในเที่ยวทั้งหมด (ผู้ใช้ 2026-12-25) · AA เป็นอย่างอื่น = ยกเลิก
+    #   ส่งครบทุก drop = ส่งเสร็จ · มี drop ช้า = ช้า · มี drop กำลังไป = กำลังเดินทาง · ที่เหลือ = รอออกรถ
+    jobs: dict[str, list[int]] = {}
+    for i, t in enumerate(trips):
+        results[i].job = t["job"]
+        if t["car_no"].strip():
+            jobs.setdefault(t["job"], []).append(i)
+    cnt = {"arrived": 0, "transit": 0, "late": 0, "pending": 0, "cancelled": 0, "stored": 0}
+    n_drops = 0
+    for idxs in jobs.values():
+        live = [i for i in idxs if not trips[i]["status_man"].strip() and results[i].status != "cancelled"]
+        st = [results[i].status for i in live]
+        if any(STORED_WORD in trips[i]["status_man"] + trips[i]["customer"] for i in idxs):
+            js = "stored"
+        elif not live:
+            js = "cancelled"
+        else:
+            n_drops += len(live)
+            js = ("arrived" if all(x == "arrived" for x in st) else "late" if "late" in st
+                  else "transit" if any(x in ("transit", "early") for x in st) else "pending")
+        cnt[js] += 1
+        for i in idxs:
+            results[i].job_status = js
+    arrived, in_transit, late, pending, cancelled = cnt["arrived"], cnt["transit"], cnt["late"], cnt["pending"], cnt["cancelled"]
 
     return SummaryResponse(
         date       = target,
         fetched_at = _thai_now().strftime("%Y-%m-%dT%H:%M:%S+07:00"),
-        total      = len(results),
+        total      = arrived + in_transit + late + pending,
+        drops      = n_drops,
+        stored     = cnt["stored"],
         arrived    = arrived,
         in_transit = in_transit,
         late       = late,
@@ -4323,7 +4350,8 @@ def build_ontime_report(rows: list, d_from: str, d_to: str, f: dict) -> dict:
         return [x[key] for x in (rowset if rowset is not None else items) if x[key] is not None]
     is_trip = lambda x: x["car"] and (not x["status"].strip() or STORED_WORD in x["status"] + x["dest"])    # ไม่มีสถานะ หรือโหลดเก็บ = รถมีงาน · ยกเลิกไม่นับ
     trips = {x["job"] or f'{x["car"]}|{x["date"]}|{x["row"]}' for x in items if is_trip(x)}
-    stored = {x["job"] or f'{x["car"]}|{x["date"]}|{x["row"]}' for x in items if is_trip(x) and STORED_WORD in x["status"] + x["dest"]}   # ในนั้นเป็นโหลดเก็บกี่เที่ยว
+    stored = {x["job"] or f'{x["car"]}|{x["date"]}|{x["row"]}' for x in items if is_trip(x) and STORED_WORD in x["status"] + x["dest"]}   # โหลดเก็บ — แสดงแยก ไม่รวมในจำนวนเที่ยว (ผู้ใช้ 2026-12-25)
+    trips -= stored
     judged = [x for x in items if x["ontime"]]
     by_origin: dict = {}
     for x in items:
@@ -4349,7 +4377,7 @@ def build_ontime_report(rows: list, d_from: str, d_to: str, f: dict) -> dict:
         ps = sum(1 for x in jd if x["ontime"] == "PASS")
         by_day.append({"date": ds, "drops": len(jd), "pass": ps, "delay": len(jd) - ps,
                        "pct": round(ps / len(jd) * 100, 1) if jd else None,
-                       "trips": len({x["job"] or f'{x["car"]}|{x["date"]}|{x["row"]}' for x in v if is_trip(x)}),
+                       "trips": len({x["job"] or f'{x["car"]}|{x["date"]}|{x["row"]}' for x in v if is_trip(x)} - stored),
                        "wait": avg(col("wait", v)), "load": avg(col("load", v))})
     return {
         "from": d_from, "to": d_to, "n_rows": len(items), "by_day": by_day,
@@ -7030,7 +7058,7 @@ def _manual_html() -> str:
     return head + MANUAL_BODY
 
 
-MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr><tr><th>🔔 แจ้งเตือนจอดนาน</th><td><div class="fl"><span class="st">เวลารถวิ่งล่าสุด (แท็บ ช่วงเวลาขับ ทุก 5 นาที)</span><span class="ar">➜</span><span class="st">จอดนิ่ง = ตอนนี้ − วิ่งล่าสุด</span><span class="ar">➜</span><span class="st">ดูว่าจอดที่ไหน</span><span class="ar">➜</span><span class="st">เกินเกณฑ์ = 🔔</span></div>① จอดกลางทาง (นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว) เกิน 30 นาที · ② จอดในคลัง (เข้าคิวคลังแล้ว ยังไม่ออก ห่างคลังไม่เกิน 1 กม.) เกิน 110 นาที · ③ จุดส่ง (ห่างลูกค้าไม่เกิน 3 กม. ยังไม่มีเวลาออก AG) เกิน 20 นาที หรือเกินค่าเฉลี่ยของลูกค้านั้น (ถึง→ออก 30 วัน) ถ้ามากกว่า · ④ ไปผิดสถานี (โหลดออกแล้ว จอดห่างลูกค้ารายอื่นที่ไม่ใช่ของรถคันนี้วันนี้ ≤ 500 ม. ตามพิกัดแท็บ ข้อมูลปลายทาง) เกิน 10 นาที · จอดเกิน 24 ชม. ไม่เตือน (ไม่มีบัตรเสียบ ข้อมูลเก่า) · มีคันใหม่ = เสียงดัง (ปิดได้ที่ 🔇 ในกระดิ่ง) · ปรับเกณฑ์ที่ ⚙️ ตั้งค่า · กดกระดิ่ง 🔔 มุมขวาบน = ดูรายการ กดชื่อรถ = กรองตารางหาคันนั้น</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>ใช้งานจริง</th><td>แถวแผนงาน − แถวที่ยกเลิก</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — นับเป็นงาน (รถมีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ยกเลิกไม่นับ · โหลดเก็บนับ) · บรรทัดล่างบอกว่าในนั้นเป็นโหลดเก็บกี่เที่ยว</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
+MANUAL_BODY = '\n<style>\n  main{padding:18px 22px;max-width:1100px}\n  .sec{background:var(--card);border:1px solid var(--line);border-radius:12px;margin:0 0 10px;box-shadow:var(--shadow)}\n  .sec summary{cursor:pointer;font-weight:700;font-size:17px;padding:12px 16px;display:flex;gap:10px;align-items:center}\n  .sec .go{margin-left:auto;font-size:13px;font-weight:500;color:var(--acc);text-decoration:none}\n  .sec table{width:100%;border-collapse:collapse}\n  .sec th{width:190px;text-align:left;vertical-align:top;padding:9px 16px;font-size:14px;color:var(--ink2);border-top:1px solid var(--line)}\n  .sec td{padding:9px 16px 9px 0;font-size:14px;line-height:1.6;border-top:1px solid var(--line)}\n  .fl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:2px 0 4px}\n  .st{border:1.5px solid var(--acc);border-radius:9px;padding:3px 10px;font-size:13px;background:var(--hover)}\n  .ar{color:var(--mut)}\n  .top{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}\n  .top button{font:inherit;font-size:13px;padding:5px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);cursor:pointer}\n</style>\n</head><body>\n<aside class="side"></aside>\n<header><h1>📖 คู่มือ — เชื่อมข้อมูลจากไหน นับ/คำนวณยังไง</h1></header>\n<main>\n<div class="top"><button type="button" onclick="document.querySelectorAll(\'.sec\').forEach(d=>d.open=true)">▼ ขยายทุกหัวข้อ</button></div>\n<details class="sec"><summary>🚛 เช็กรถ <a href="/" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตำแหน่งรถ: eZView API ทุก 1 นาที (ถ้าดึงไม่ได้ ใช้ชีต PTGL แทนอัตโนมัติ) · งาน: ชีตแผนงาน · เวลาเข้า-ออกจริง: TMS (เติมเฉพาะช่องที่ยังว่าง)</td></tr><tr><th>การ์ดบนหัวหน้า</th><td>นับเป็น <b>เที่ยว</b> (เลข JOB คอลัมน์ B ไม่ซ้ำ · หลาย drop = 1 เที่ยว) · เที่ยวทั้งหมด <b>ไม่รวม</b>โหลดเก็บและยกเลิก (= จำนวนเที่ยวในรายงาน On Time) · แถวที่ยังไม่มีเบอร์รถไม่นับ · ส่งเสร็จแล้ว = ส่งครบทุก drop · คาดว่าจะช้า = มี drop ใดช้ากว่ากำหนดเกิน 15 นาที · กำลังเดินทาง = ยังไม่ครบ ไม่ช้า · รอออกรถ = ยังคำนวณ ETA ไม่ได้ · ตารางด้านล่างยังแสดงทีละ drop</td></tr><tr><th>ถึงช้า/ทันไหม (ETA)</th><td><div class="fl"><span class="st">ระยะทางถนน (API เส้นทาง · ถ้าไม่ได้ = เส้นตรง × 1.35)</span><span class="ar">➜</span><span class="st">÷ 45 กม./ชม.</span><span class="ar">➜</span><span class="st">+ เวลาโหลดตามคลัง/ประเภทรถ (ไม่มีในตาราง = 45 นาที)</span><span class="ar">➜</span><span class="st">+ ลงของ drop ละ 45 นาที</span><span class="ar">➜</span><span class="st">= เวลาถึงโดยประมาณ</span></div></td></tr><tr><th>ถึงปลายทางแล้ว</th><td>GPS อยู่ห่างลูกค้าไม่เกิน 3 กม.</td></tr><tr><th>GPS ไม่อัปเดต</th><td>พิกัดเก่ากว่า 20 นาที — ขึ้นเตือนและไม่ใช้คำนวณ ETA</td></tr><tr><th>🔔 แจ้งเตือนจอดนาน</th><td><div class="fl"><span class="st">เวลารถวิ่งล่าสุด (แท็บ ช่วงเวลาขับ ทุก 5 นาที)</span><span class="ar">➜</span><span class="st">จอดนิ่ง = ตอนนี้ − วิ่งล่าสุด</span><span class="ar">➜</span><span class="st">ดูว่าจอดที่ไหน</span><span class="ar">➜</span><span class="st">เกินเกณฑ์ = 🔔</span></div>① จอดกลางทาง (นอกคลัง/นอกลูกค้า หลังโหลดออกแล้ว) เกิน 30 นาที · ② จอดในคลัง (เข้าคิวคลังแล้ว ยังไม่ออก ห่างคลังไม่เกิน 1 กม.) เกิน 110 นาที · ③ จุดส่ง (ห่างลูกค้าไม่เกิน 3 กม. ยังไม่มีเวลาออก AG) เกิน 20 นาที หรือเกินค่าเฉลี่ยของลูกค้านั้น (ถึง→ออก 30 วัน) ถ้ามากกว่า · ④ ไปผิดสถานี (โหลดออกแล้ว จอดห่างลูกค้ารายอื่นที่ไม่ใช่ของรถคันนี้วันนี้ ≤ 500 ม. ตามพิกัดแท็บ ข้อมูลปลายทาง) เกิน 10 นาที · จอดเกิน 24 ชม. ไม่เตือน (ไม่มีบัตรเสียบ ข้อมูลเก่า) · มีคันใหม่ = เสียงดัง (ปิดได้ที่ 🔇 ในกระดิ่ง) · ปรับเกณฑ์ที่ ⚙️ ตั้งค่า · กดกระดิ่ง 🔔 มุมขวาบน = ดูรายการ กดชื่อรถ = กรองตารางหาคันนั้น</td></tr></table></details>\n<details class="sec"><summary>📋 แผนงาน <a href="/plan" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน แท็บ “แผนงาน Gasbulk” (แสดง A–Z) · แก้ในเว็บ = เขียนลงชีตทันที</td></tr><tr><th>แถวแผนงาน</th><td>ทุกแถวของวันที่เลือก (ตามคลังที่เลือก)</td></tr><tr><th>เที่ยวทั้งหมด</th><td>นับเลข JOB ไม่ซ้ำ (หลาย drop = 1 เที่ยว) เฉพาะแถวที่มีเบอร์รถ · ไม่รวมโหลดเก็บและยกเลิก · เลขเดียวกับหน้าเช็กรถและรายงาน On Time</td></tr><tr><th>โหลดเก็บ</th><td>สถานะ/ปลายทางมีคำว่า “โหลดเก็บ” — แสดงแยก ไม่รวมในเที่ยวทั้งหมด (แต่รถคันนั้นยังถือว่ามีงาน)</td></tr><tr><th>ยกเลิก</th><td>สถานะ (AA) เป็นยกเลิก — ไม่นับเป็นงาน</td></tr><tr><th>On Time</th><td><div class="fl"><span class="st">ผล PASS/Delay จากคอลัมน์ AV ในชีต</span><span class="ar">➜</span><span class="st">PASS ÷ drop ที่มีผล × 100</span><span class="ar">➜</span><span class="st">≥ 95% = ผ่านเป้า (เขียว)</span></div>PASS = ถึงลูกค้าช้าไม่เกิน 30 นาที · Delay = ช้าเกิน 30 นาที · กดปุ่ม Delay / 📝 ยังไม่ใส่สาเหตุ / PASS = กรองตาราง แล้วกด 📝 สาเหตุ ของแถว → ลงคอลัมน์ “สาเหตุ On Time”</td></tr></table></details>\n<details class="sec"><summary>👤 ข้อมูลพขร <a href="/plan/people" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลพขร.” (เอกสาร/บัตร) และตารางสถานะรายวัน</td></tr><tr><th>ตารางสถานะ</th><td>รหัสรายวัน เช่น W ทำงาน · OT · SB รองาน · H พักร้อน · หยุด · ลา — เลือกรหัสแล้วกดช่อง = บันทึกลงชีต</td></tr><tr><th>⚠ ในช่อง</th><td>มีงานในแผนงานวันนั้น แต่ลงหยุด/ลา — ให้เช็กว่าลงผิดหรือไม่</td></tr><tr><th>เอกสาร</th><td>แดง = หมดอายุ/ไม่มี · ส้ม = ใกล้หมด · 🔔 แจ้งเตือน = จำนวนรายการที่ต้องดู</td></tr></table></details>\n<details class="sec"><summary>⏱ ชม.ขับ/ทำงาน <a href="/plan/hours" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>บัตร พขร. (แท็บ ช่วงเวลาขับ ไฟล์ Master) · เข้า-ออกลาน (แท็บ “ชั่วโมงทำงาน” ไฟล์ ข้อมูลรถ+พขร เขียนโดยสคริปต์ทุก 5 นาที เฉพาะรถแก๊ส) · ทริป (แผนงาน) · วันหยุด (ตารางสถานะ ข้อมูลพขร)</td></tr><tr><th>ชั่วโมงทำงาน</th><td><div class="fl"><span class="st">รถออกจากลาน (เกิน 200 ม.)</span><span class="ar">➜</span><span class="st">จบเมื่อกลับเข้าลาน หรือ รถจอดนิ่ง ≥ 8 ชม.</span><span class="ar">➜</span><span class="st">ทำงาน = จบ − เริ่ม</span></div>นับที่วันเริ่มรอบ · เวลาที่ทับกันนับครั้งเดียว · ไม่มีรอบลาน = นับจากบัตร (เริ่มเสียบ → หยุดขับไม่ต่อภายใน 8 ชม.) · ไป 2 คน: คนที่ไม่เสียบบัตรได้ชั่วโมงเมื่อมีชื่อในแผนงานวันนั้น</td></tr><tr><th>ชั่วโมงขับ</th><td>นาทีที่รถวิ่งจริงตอนบัตรเสียบ (ไม่นับจอด/รอโหลด) — ขับ ≤ ทำงาน เสมอ</td></tr><tr><th>ทริป / ⏱ ทริป / กม.</th><td>1 เลข JOB = 1 ทริป (หลาย drop ก็ 1) · ยกเลิกไม่นับ · ⏱ ทริป = ส่งเสร็จ − เข้าลาน ตามแผนงาน (ข้ามวันรวมทั้งทริป) · กม. = ระยะตามแท็บ “ข้อมูลปลายทาง” (ไม่ใช่ GPS)</td></tr><tr><th>สรุป 7 วัน</th><td>รวมชั่วโมงทำงาน 7 วัน เทียบ 72 ชม. · 🔴 เกิน 72 · 🟠 ไม่ได้หยุด 7 วัน · 🟠 ทำงานแต่ชีตลงหยุด/ลา · กดช่องวัน = ดูวิธีนับของวันนั้น</td></tr></table></details>\n<details class="sec"><summary>🚛 ข้อมูลรถ <a href="/plan/cars" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ไฟล์ ข้อมูลรถ+พขร แท็บ “ข้อมูลรถ” (อ่านอย่างเดียว แก้ที่ชีต) + ตารางสถานะรถรายวัน</td></tr><tr><th>ตัวแดง</th><td>ไม่มี Meter / สถานะรถไม่ใช่ “ใช้งาน”</td></tr></table></details>\n<details class="sec"><summary>📊 รายงาน On Time <a href="/report" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ชีตแผนงาน (อ่านอย่างเดียว) · ระยะทางจากแท็บ “ข้อมูลปลายทาง” · รีเฟรชเองทุก 30 นาที</td></tr><tr><th>On Time %</th><td>PASS ÷ drop ที่มีผลในคอลัมน์ AV × 100 · เป้า 95%</td></tr><tr><th>จำนวนเที่ยว</th><td>นับเลข JOB ไม่ซ้ำ (ไม่รวมยกเลิกและโหลดเก็บ) · บรรทัดล่างบอกจำนวนโหลดเก็บแยกไว้ · ตรงกับการ์ด เที่ยวทั้งหมด ในหน้าเช็กรถ</td></tr><tr><th>งานทั้งหมด (drop)</th><td>ทุกจุดส่ง (ทุกแถว) ในช่วงวันที่</td></tr><tr><th>รอโหลด</th><td><div class="fl"><span class="st">เข้าลาน (AB)</span><span class="ar">➜</span><span class="st">เริ่มโหลด (AC)</span></div>เฉลี่ยทุกงาน (นาที)</td></tr><tr><th>โหลดสินค้า</th><td><div class="fl"><span class="st">เริ่มโหลด (AC)</span><span class="ar">➜</span><span class="st">โหลดเสร็จ (AD)</span></div></td></tr><tr><th>เดินทางไปปลายทาง</th><td><div class="fl"><span class="st">ออกคลัง (AE)</span><span class="ar">➜</span><span class="st">ถึงปลายทาง (AF)</span></div></td></tr><tr><th>อยู่ที่สถานี / ส่งสินค้า</th><td><div class="fl"><span class="st">ถึงปลายทาง (AF)</span><span class="ar">➜</span><span class="st">ออกปลายทาง (AG)</span></div></td></tr><tr><th>เพิ่มขึ้น / ลดลง</th><td>เทียบกับช่วงก่อนหน้าที่ยาวเท่ากัน (เช่น 7 วันนี้ vs 7 วันก่อน) ด้วยตัวกรองเดียวกัน</td></tr><tr><th>สายใกล้/กลาง/ไกล</th><td>ใกล้ ≤ 80 กม. · กลาง 81–250 · ไกล > 250 กม.</td></tr><tr><th>ตัวกรอง</th><td>เลือกหลายประเภทรถได้ (เช่น 08 + 10 Tons = สิบล้อทั้งหมด) · กดกราฟ/ตาราง = กรองทั้งหน้า</td></tr></table></details>\n<details class="sec"><summary>🚦 รายงาน รถพร้อมใช้ <a href="/ready" class="go">เปิดหน้า ›</a></summary><table><tr><th>เชื่อมข้อมูลจาก</th><td>ตารางสถานะรายวันในไฟล์ ข้อมูลรถ+พขร (รถ และ พขร.)</td></tr><tr><th>แบ่งกลุ่มจากคำอธิบายรหัส</th><td>วิ่งงาน · ว่างงาน (พร้อมใช้) · ไม่มีคนขับ · ไม่พร้อม (ซ่อม/เช็กระยะ ฯลฯ)</td></tr><tr><th>% พร้อมใช้</th><td>(วิ่งงาน + ว่างงาน) ÷ รถทั้งหมด · หลายวัน = เฉลี่ยต่อวัน · แยกตามพื้นที่ประจำรถ / ประเภทรถ</td></tr><tr><th>พนักงานขับรถ</th><td>🟢 พร้อม (พักครบ 8 ชม.) · 🟡 พักอยู่ · 🔵 กำลังทำงาน — จากชั่วโมงทำงานล่าสุด</td></tr></table></details>\n<p style="color:var(--mut);font-size:13px">กดหัวข้อเพื่อเปิด · ตัวเลขทุกหน้าคำนวณจากชีตจริงตามวิธีด้านบน — ถ้าตัวเลขแปลก ให้เช็กข้อมูลต้นทางในชีตก่อน</p>\n</main></body></html>'
 
 
 @app.get("/manual", response_class=HTMLResponse, include_in_schema=False)
@@ -8122,7 +8150,7 @@ function render(){
       (pct == null ? '' : '<div class="dl ' + (pct >= tgt ? 'good' : 'bad') + '" data-tip="' + esc('เป้า On Time ' + tgt + '% ขึ้นไป' + (REP.prev && pctOf(REP.prev.kpi) != null ? ' · ช่วงก่อน ' + num(pctOf(REP.prev.kpi), 1) + '%' : '')) + '">' +
         (pct >= tgt ? '✓ ผ่านเป้า ' + tgt + '%' : '⚠ ต่ำกว่าเป้า ' + tgt + '%') + '</div>') +
       '<div class="s" style="margin-top:6px"><b>PASS</b> = ส่งถึงลูกค้าไม่ช้าเกิน 30 นาที · <b>Delay</b> = ช้าเกิน 30 นาที · <b>เป้า ' + tgt + '% ขึ้นไป</b></div></div>' +
-    tile('จำนวนเที่ยว', num(k.trips, 0), '', (REP.from === REP.to ? dmy(REP.from) : dmy(REP.from) + ' – ' + dmy(REP.to)) + ' · รวมโหลดเก็บ ' + num(k.stored || 0, 0) + ' เที่ยว', '', '#2a78d6', '🚚', delta(k.trips, pk.trips, ' เที่ยว', 'high')) +
+    tile('จำนวนเที่ยว', num(k.trips, 0), '', (REP.from === REP.to ? dmy(REP.from) : dmy(REP.from) + ' – ' + dmy(REP.to)) + ' · โหลดเก็บ (ไม่นับรวม) ' + num(k.stored || 0, 0) + ' เที่ยว', '', '#2a78d6', '🚚', delta(k.trips, pk.trips, ' เที่ยว', 'high')) +
     tile('งานทั้งหมด (drop)', num(REP.n_rows, 0), '', 'จุดส่งทั้งหมด · มีผล On Time ' + num(judged, 0), '', '#6250d6', '📦', delta(REP.n_rows, REP.prev && REP.prev.n_rows, ' drop', 'high')) +
     tile('รอโหลดสินค้า (เฉลี่ย)', num(k.wait), 'นาที', sub2('เข้าลาน → เริ่มโหลด', k.wait), '', '#7c5cd6', '⏳', delta(k.wait, pk.wait, ' นาที', 'low')) +
     tile('โหลดสินค้า (เฉลี่ย)', num(k.load), 'นาที', sub2('เริ่มโหลด → โหลดเสร็จ', k.load), '', '#d6487f', '⛽', delta(k.load, pk.load, ' นาที', 'low')) +
@@ -10498,6 +10526,21 @@ ROWS_EL.addEventListener('drop', e => {
   saveCell(x, 15, old, car, false);
 });
 
+// นับเป็นเที่ยว (เลข JOB ไม่ซ้ำ) กติกาเดียวกับรายงาน On Time/เช็กรถ: มีเบอร์รถ + ช่อง AA ว่าง · โหลดเก็บแยก ไม่รวม · ยกเลิกไม่นับ
+function planCount(rs){
+  const st = new Set(), tr = new Set(), all = new Set(), dr = [];
+  let nocar = 0;
+  rs.forEach(x => {
+    const car = String(x.cells[15] || '').trim(), off = x.cancelled || String(x.status || '').trim();
+    const k = x.cells[1] || 'row' + x.row;
+    if(!car){ if(!off) nocar++; return; }
+    all.add(k);
+    if(x.stored) st.add(k); else if(!off){ tr.add(k); dr.push(k); }
+  });
+  st.forEach(k => tr.delete(k));
+  return {trips: tr.size, drops: dr.filter(k => tr.has(k)).length, stored: st.size, cancel: all.size - tr.size - st.size, nocar: nocar};
+}
+
 function render(){
   if(!DATA) return;
   updateCarBar();
@@ -10509,12 +10552,12 @@ function render(){
   const rows = DATA.rows.filter(x =>
     (!depot || x.cells[SRC_COL] === depot) && (!ONLYCHG || x.chg) && (!OTF || (OTF === 'nowhy' ? x.ot === 'Delay' && !(x.why || {}).ot : x.ot === OTF)) &&
     (!q || x.cells.join(' ').toLowerCase().includes(q)));
-  const st = rows0.filter(x => x.stored).length, cx = rows0.filter(x => x.cancelled && !x.stored).length;     // โหลดเก็บ = รถมีงาน นับในใช้งานจริง
+  const pc = planCount(rows0);
   document.getElementById('cards').innerHTML =
     '<div class="c"><b>' + rows0.length + '</b><span>แถวแผนงาน</span></div>' +
-    '<div class="c"><b>' + (rows0.length - cx) + '</b><span>ใช้งานจริง</span></div>' +
-    '<div class="c"><b>' + st + '</b><span>โหลดเก็บ (นับเป็นงาน)</span></div>' +
-    '<div class="c"><b style="color:var(--late)">' + cx + '</b><span>ยกเลิก</span></div>' + otCard(depot);
+    '<div class="c"><b>' + pc.trips + '</b><span>เที่ยวทั้งหมด (' + pc.drops + ' drop)' + (pc.nocar ? '<br>ยังไม่ใส่รถ ' + pc.nocar + ' แถว' : '') + '</span></div>' +
+    '<div class="c"><b>' + pc.stored + '</b><span>โหลดเก็บ (ไม่นับรวม)</span></div>' +
+    '<div class="c"><b style="color:var(--late)">' + pc.cancel + '</b><span>เที่ยวยกเลิก</span></div>' + otCard(depot);
   // เลือกเฉพาะคอลัมน์ในกลุ่มที่เปิดอยู่ (B = เลข JOB ตรึงไว้เสมอ)
   const compact = COLMODE === 'compact';
   document.getElementById('chips').hidden = compact;                       // ปุ่มกลุ่มคอลัมน์ใช้เฉพาะมุมมอง "ทั้งหมด"
@@ -12755,11 +12798,11 @@ function isDone(t){
 
 // กรองที่เจาะจงสถานะเดียว (จากคลิกการ์ดสรุป) — ต้องเห็นครบตามจำนวนบนการ์ด
 // จึงไม่เอาการ์ดปิดงานแล้ว (isDone) มาบังผลลัพธ์เหมือนมุมมองอื่น
-const STATUS_FILTERS = {
-  arrived:   t => t.status === 'arrived',
-  transit:   t => t.status === 'transit' || t.status === 'early',
-  pending:   t => t.status === 'pending',
-  cancelled: t => t.status === 'cancelled',
+const STATUS_FILTERS = {                // การ์ดนับเป็นเที่ยว → กดแล้วโชว์ทุก drop ของเที่ยวที่อยู่ในกลุ่มนั้น
+  arrived:   t => (t.job_status || t.status) === 'arrived',
+  transit:   t => (t.job_status || t.status) === 'transit' || (!t.job_status && t.status === 'early'),
+  pending:   t => (t.job_status || t.status) === 'pending',
+  cancelled: t => ['cancelled', 'stored'].includes(t.job_status || t.status),
 };
 
 // ── แจ้งเตือนรถจอดนิ่ง (เกณฑ์ตั้งที่หน้า ⚙️ ตั้งค่า) ──────────────────────
@@ -12948,7 +12991,7 @@ function render(){
       + '</tr>';
   }).join('') : '<tr><td colspan="18" class="empty">'
       + (ALL.length
-          ? 'ไม่มีทริปที่ตรงกับมุมมองนี้ (วันนี้มี ' + ALL.length + ' ทริป)<br>'
+          ? 'ไม่มีทริปที่ตรงกับมุมมองนี้ (วันนี้มี ' + ALL.length + ' drop)<br>'
             + '<span style="font-size:13px">ลองกดชิป <b>ทั้งหมด</b> ด้านบน หรือเปลี่ยนวันที่</span>'
           : 'ไม่มีทริปในวันที่เลือก')
       + '</td></tr>';
@@ -12960,7 +13003,7 @@ function render(){
 
   const doneCount = ALL.filter(isDone).length;
   const foot = document.getElementById('foot');
-  foot.innerHTML = 'แสดง ' + list.length + ' ทริป (จากทั้งวัน ' + ALL.length + ' ทริป)'
+  foot.innerHTML = 'แสดง ' + list.length + ' drop (จากทั้งวัน ' + ALL.length + ' drop)'
     + (doneCount
         ? ' · <button type="button" id="toggleDone" class="linkbtn">'
           + (SHOW_DONE ? 'ซ่อนคันที่ปิดงานแล้ว (' + doneCount + ')'
@@ -12986,12 +13029,12 @@ async function load(){
     ALL = j.trips || [];
     await loadChased();
     document.getElementById('cards').innerHTML =
-        card(j.total,'ทริปทั้งหมด','','all')
+        card(j.total,'เที่ยวทั้งหมด' + (j.drops && j.drops !== j.total ? ' (' + j.drops + ' drop)' : ''),'','all')
       + card(j.arrived,'ส่งเสร็จแล้ว','ok','arrived')
       + card(j.in_transit,'กำลังเดินทาง','tr','transit')
       + card(j.late,'คาดว่าจะช้า','late','late')
       + card(j.pending,'รอออกรถ','','pending')
-      + card(j.cancelled || 0,'ยกเลิก/โหลดเก็บ','','cancelled');
+      + card(j.stored || 0,'โหลดเก็บ (ไม่นับรวม)' + (j.cancelled ? ' · ยกเลิก ' + j.cancelled + ' เที่ยว' : ''),'','cancelled');
     document.getElementById('stamp').innerHTML =
       '<span class="dot"></span>อัปเดต ' + String(j.fetched_at).slice(11,16) + ' น.';
     render();
